@@ -13,10 +13,10 @@ const Invoice=m.model('Invoice',new S({kind:{type:String,enum:['sales','purchase
  amount:Number,tax:{type:Number,default:0},total:Number,qty:Number,rate:Number,signature:String,signedBy:String,signedAt:Date,paid:{type:Number,default:0},file:String,
  status:{type:String,default:'outstanding'}},{timestamps:true}));
 const Setting=m.model('Setting',new S({company:String,address:String,gstin:String,financialYear:String,invoicePrefix:String}));
-const SalesTemplate=m.model('SalesTemplate',new S({file:String,mimeType:String,counter:{type:Number,default:0},prefix:{type:String,default:'INV'},year:{type:Number,default:()=>new Date().getFullYear()},
+const SalesTemplate=m.model('SalesTemplate',new S({file:String,fileData:Buffer,mimeType:String,counter:{type:Number,default:0},prefix:{type:String,default:'INV'},year:{type:Number,default:()=>new Date().getFullYear()},
  placement:{numX:{type:Number,default:300},numY:{type:Number,default:700},dateX:{type:Number,default:300},dateY:{type:Number,default:685},colonX:{type:Number,default:400},rowHeight:{type:Number,default:16},valueX:{type:Number,default:420},sigX:{type:Number,default:380},sigY:{type:Number,default:40},sigW:{type:Number,default:130},sigH:{type:Number,default:45}},
  createdAt:{type:Date,default:Date.now}}));
-const GeneratedInvoice=m.model('GeneratedInvoice',new S({templateId:{type:O,ref:'SalesTemplate'},invoiceNumber:String,invoiceDate:Date,file:String,createdBy:O,createdAt:{type:Date,default:Date.now}}));
+const GeneratedInvoice=m.model('GeneratedInvoice',new S({templateId:{type:O,ref:'SalesTemplate'},invoiceNumber:String,invoiceDate:Date,file:String,fileData:Buffer,createdBy:O,createdAt:{type:Date,default:Date.now}}));
 const Log=m.model('Log',new S({user:O,action:String,detail:String},{timestamps:true}));
 const ReimbursementBill=m.model('ReimbursementBill',new S({
  billNumber:String,billDate:Date,referenceNumber:String,billingPeriod:String,description:String,department:String,

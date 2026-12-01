@@ -175,16 +175,28 @@ const resizeSig=async data=>{
  return `data:image/${isPng?'png':'jpeg'};base64,`+resized.toString('base64');
 };
 
-const upTemplate=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,'tpl-'+Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
- fileFilter:(q,f,cb)=>cb(null,/pdf|image/.test(f.mimetype))});
+const upTemplate=multer({storage:multer.memoryStorage(),
+ fileFilter:(q,f,cb)=>cb(null,/pdf|image/.test(f.mimetype)),limits:{fileSize:4*1024*1024}});
+
+// Serve template file bytes directly from MongoDB (avoids /tmp ephemerality)
+r.get('/sales-entry/template/file',W(async(q,s)=>{
+ const t=await SalesTemplate.findOne();
+ if(!t)return s.status(404).json({error:'No template'});
+ if(t.fileData){s.setHeader('Content-Type',t.mimeType||'application/pdf');return s.send(t.fileData.buffer||Buffer.from(t.fileData));}
+ const fp=path.join(uploadsDir,t.file);
+ if(fs.existsSync(fp)){s.setHeader('Content-Type',t.mimeType||'application/pdf');return s.sendFile(fp);}
+ s.status(404).json({error:'Template file not found; please re-upload'})}));
 
 // Upload / replace template
 r.post('/sales-entry/template',auth('admin','accountant'),upTemplate.single('file'),W(async(q,s)=>{
  if(!q.file)throw new Error('File required');
  const existing=await SalesTemplate.findOne();
  const counter=existing?.counter||0,year=existing?.year||new Date().getFullYear();
+ const fileData=q.file.buffer;
+ const filename='tpl-'+Date.now()+'-'+q.file.originalname.replace(/\s+/g,'_');
+ await fsp.writeFile(path.join(uploadsDir,filename),fileData).catch(()=>{});
  await SalesTemplate.deleteMany({});
- const t=await SalesTemplate.create({file:q.file.filename,mimeType:q.file.mimetype,prefix:q.body.prefix||'INV',counter,year});
+ const t=await SalesTemplate.create({file:filename,fileData,mimeType:q.file.mimetype,prefix:q.body.prefix||'INV',counter,year});
  s.json({id:t._id,file:'/uploads/'+t.file,mimeType:t.mimeType,counter:t.counter,prefix:t.prefix,year:t.year,placement:t.placement})}));
 
 // Save placement coordinates
@@ -201,11 +213,11 @@ r.put('/sales-entry/template/placement',auth('admin','accountant'),W(async(q,s)=
 r.get('/sales-entry/template',auth(),W(async(q,s)=>{
  const t=await SalesTemplate.findOne();
  if(!t)return s.json(null);
- s.json({id:t._id,file:'/uploads/'+t.file,mimeType:t.mimeType,counter:t.counter,prefix:t.prefix,year:t.year,placement:t.placement})}));
+ s.json({id:t._id,file:'/uploads/'+t.file,mimeType:t.mimeType,counter:t.counter,prefix:t.prefix,year:t.year,placement:t.placement,hasData:!!t.fileData})}));
 
 // Generate invoice from template — uses saved placement coords, year-aware serial
 r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>{
- const t=await SalesTemplate.findOne();if(!t)throw new Error('No template uploaded yet');
+ const t=await SalesTemplate.findOne().select('+fileData');if(!t)throw new Error('No template uploaded yet');
  const thisYear=new Date().getFullYear();
  // Reset counter when year changes
  if(t.year!==thisYear)await SalesTemplate.findByIdAndUpdate(t._id,{$set:{counter:0,year:thisYear}});
@@ -221,9 +233,15 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
  const p=updated.placement||{};
  const tplPath=path.join(uploadsDir,t.file);
  const isPdf=/pdf/.test(t.mimeType);
- let outFilename;
+ let outFilename,outBytes;
  if(isPdf){
-  const pdfBytes=await fsp.readFile(tplPath);
+  let pdfBytes;
+  if(process.env.VERCEL){
+   if(!t.fileData)throw new Error('Template file not found; please re-upload the template');
+   pdfBytes=t.fileData.buffer||Buffer.from(t.fileData);
+  }else{
+   pdfBytes=await fsp.readFile(tplPath);
+  }
   const pdfDoc=await PDFDocument.load(pdfBytes);
   const page=pdfDoc.getPages()[0];
   const font=await pdfDoc.embedFont(StandardFonts.HelveticaBold);
@@ -241,9 +259,11 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
   drawDigitalSig(page,font,p.sigX??380,p.sigY??475);
   const outBytes=await pdfDoc.save();
   outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
-  await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes);
+  await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes).catch(()=>{});
+  const gi=await GeneratedInvoice.create({templateId:t._id,invoiceNumber,invoiceDate,file:outFilename,fileData:Buffer.from(outBytes),createdBy:q.user.id});
+  await log(q,'salesentry.generate',invoiceNumber);
+  return s.json({id:gi._id,invoiceNumber,invoiceDate,file:'/uploads/'+outFilename,isPdf});
  }else{
-  // Image template: client must have sent a pre-rendered PDF blob
   outFilename=t.file;
  }
  const gi=await GeneratedInvoice.create({templateId:t._id,invoiceNumber,invoiceDate,file:outFilename,createdBy:q.user.id});
@@ -251,9 +271,14 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
  s.json({id:gi._id,invoiceNumber,invoiceDate,file:'/uploads/'+outFilename,isPdf});
 }));
 
-// List generated invoices
-r.get('/sales-entry/invoices',auth(),W(async(q,s)=>{
- s.json(await GeneratedInvoice.find().sort('-createdAt').limit(100).populate('createdBy','name'))}));
+// Serve generated invoice file by ID from MongoDB
+r.get('/sales-entry/invoice-file/:id',W(async(q,s)=>{
+ const gi=await GeneratedInvoice.findById(q.params.id);
+ if(!gi)return s.status(404).json({error:'Not found'});
+ if(gi.fileData){s.setHeader('Content-Type','application/pdf');s.setHeader('Content-Disposition','inline;filename="'+gi.file+'"');return s.send(gi.fileData.buffer||Buffer.from(gi.fileData));}
+ const fp=path.join(uploadsDir,gi.file);
+ if(fs.existsSync(fp))return s.sendFile(fp);
+ s.status(404).json({error:'File not found; please regenerate'})}));
 
 // Draw digital signature block above existing (Authorised Signatory) in the template
 function drawDigitalSig(page,font,x,y){
@@ -268,13 +293,13 @@ function drawDigitalSig(page,font,x,y){
 }
 
 // Bulk generate: one invoice per page of uploaded PDF
-const upBulk=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,'bulk-'+Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
- fileFilter:(q,f,cb)=>cb(null,f.mimetype==='application/pdf')});
+const upBulk=multer({storage:multer.memoryStorage(),
+ fileFilter:(q,f,cb)=>cb(null,f.mimetype==='application/pdf'),limits:{fileSize:4*1024*1024}});
 
 r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.single('file'),W(async(q,s)=>{
  if(!q.file)throw new Error('PDF required');
- const t=await SalesTemplate.findOne();if(!t)throw new Error('No template uploaded yet');
- const srcBytes=await fsp.readFile(q.file.path);
+ const t=await SalesTemplate.findOne().select('+fileData');if(!t)throw new Error('No template uploaded yet');
+ const srcBytes=q.file.buffer;
  const srcDoc=await PDFDocument.load(srcBytes);
  const pageCount=srcDoc.getPageCount();
  if(pageCount<1)throw new Error('Empty PDF');
@@ -313,13 +338,11 @@ r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.si
   drawDigitalSig(page,font,p.sigX??380,p.sigY??475);
   const outBytes=await outDoc.save();
   const outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
-  await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes);
-  const gi=await GeneratedInvoice.create({templateId:t._id,invoiceNumber,invoiceDate,file:outFilename,createdBy:q.user.id});
+  await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes).catch(()=>{});
+  const gi=await GeneratedInvoice.create({templateId:t._id,invoiceNumber,invoiceDate,file:outFilename,fileData:Buffer.from(outBytes),createdBy:q.user.id});
   await log(q,'salesentry.generate',invoiceNumber);
   results.push({id:gi._id,invoiceNumber,invoiceDate,file:'/uploads/'+outFilename});
  }
- // Clean up uploaded bulk file
- await fsp.unlink(q.file.path).catch(()=>{});
  s.json(results);
 }));
 
