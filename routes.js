@@ -272,8 +272,10 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
   // Draw name+date directly above the existing '(Authorised Signatory)' label
   const sigTextX=p.sigX&&p.sigX>52?p.sigX:52;
   const sigLabelY=p.sigY&&p.sigY>100?p.sigY:443;
-  page.drawText('Chidanand Mudkavi',{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
-  page.drawText("Date: 2026.11.02 13:48:49+05'30'",{x:sigTextX,y:sigLabelY+12,size:9,font,color:rgb(0,0,0)});
+  const signerName=q.user.name||'';
+  const now=new Date(),sigDate=String(now.getDate()).padStart(2,'0')+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+now.getFullYear();
+  if(signerName)page.drawText(signerName,{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
+  if(signerName)page.drawText('Date: '+sigDate,{x:sigTextX,y:sigLabelY+12,size:9,font,color:rgb(0,0,0)});
   const outBytes=await pdfDoc.save();
   outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
   await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes).catch(()=>{});
@@ -363,8 +365,10 @@ r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.si
   // Draw name+date directly above the existing '(Authorised Signatory)' label
   const sigTextX=p.sigX&&p.sigX>52?p.sigX:52;
   const sigLabelY=p.sigY&&p.sigY>100?p.sigY:443;
-  page.drawText('Chidanand Mudkavi',{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
-  page.drawText("Date: 2026.11.02 13:48:49+05'30'",{x:sigTextX,y:sigLabelY+12,size:9,font,color:rgb(0,0,0)});
+  const signerName=q.user.name||'';
+  const now=new Date(),sigDate=String(now.getDate()).padStart(2,'0')+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+now.getFullYear();
+  if(signerName)page.drawText(signerName,{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
+  if(signerName)page.drawText('Date: '+sigDate,{x:sigTextX,y:sigLabelY+12,size:9,font,color:rgb(0,0,0)});
   const outBytes=await outDoc.save();
   const outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
   await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes).catch(()=>{});
