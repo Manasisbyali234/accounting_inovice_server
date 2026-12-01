@@ -269,14 +269,18 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
   page.drawText('Invoice Date',{x:labelX,y:dateY,size:10,font,color:rgb(0,0,0)});
   page.drawText(':',{x:colonX,y:dateY,size:10,font,color:rgb(0,0,0)});
   page.drawText(dateStr,{x:vx,y:dateY,size:10,font,color:rgb(0,0,0)});
-  // Draw name+date directly above the existing '(Authorised Signatory)' label
+  // Draw name, date, (Authorised Signatory) inside the signatory box
   const sigTextX=p.sigX&&p.sigX>52?p.sigX:52;
   const sigLabelY=p.sigY&&p.sigY>100?p.sigY:443;
-  page.drawRectangle({x:sigTextX-2,y:sigLabelY+8,width:220,height:24,color:rgb(1,1,1),opacity:1});
-  const signerName=q.user.name||'';
-  const now=new Date(),sigDate=now.getFullYear()+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+String(now.getDate()).padStart(2,'0');
-  if(signerName)page.drawText(signerName,{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
-  if(signerName)page.drawText('Date: '+sigDate,{x:sigTextX,y:sigLabelY+12,size:9,font,color:rgb(0,0,0)});
+  // White-out area for 3 lines above company details
+  page.drawRectangle({x:sigTextX-2,y:sigLabelY,width:240,height:36,color:rgb(1,1,1),opacity:1});
+  const signerName='Chidanand Mudkavi';
+  const now=new Date();
+  const tz='+05\'30\'';
+  const sigDate=now.getFullYear()+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+String(now.getDate()).padStart(2,'0')+' '+String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0')+':'+String(now.getSeconds()).padStart(2,'0')+tz;
+  page.drawText(signerName,{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
+  page.drawText('Date: '+sigDate,{x:sigTextX,y:sigLabelY+13,size:8,font,color:rgb(0,0,0)});
+  page.drawText('(Authorised Signatory)',{x:sigTextX,y:sigLabelY+2,size:9,font,color:rgb(0,0,0)});
   const outBytes=await pdfDoc.save();
   outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
   await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes).catch(()=>{});
@@ -363,14 +367,18 @@ r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.si
   page.drawText('Invoice Date',{x:labelX,y:dateY,size:10,font,color:rgb(0,0,0)});
   page.drawText(':',{x:colonX,y:dateY,size:10,font,color:rgb(0,0,0)});
   page.drawText(dateStr,{x:vx,y:dateY,size:10,font,color:rgb(0,0,0)});
-  // Draw name+date directly above the existing '(Authorised Signatory)' label
+  // Draw name, date, (Authorised Signatory) inside the signatory box
   const sigTextX=p.sigX&&p.sigX>52?p.sigX:52;
   const sigLabelY=p.sigY&&p.sigY>100?p.sigY:443;
-  page.drawRectangle({x:sigTextX-2,y:sigLabelY+8,width:220,height:24,color:rgb(1,1,1),opacity:1});
-  const signerName=q.user.name||'';
-  const now=new Date(),sigDate=now.getFullYear()+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+String(now.getDate()).padStart(2,'0');
-  if(signerName)page.drawText(signerName,{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
-  if(signerName)page.drawText('Date: '+sigDate,{x:sigTextX,y:sigLabelY+12,size:9,font,color:rgb(0,0,0)});
+  // White-out area for 3 lines above company details
+  page.drawRectangle({x:sigTextX-2,y:sigLabelY,width:240,height:36,color:rgb(1,1,1),opacity:1});
+  const signerName='Chidanand Mudkavi';
+  const now=new Date();
+  const tz='+05\'30\'';
+  const sigDate=now.getFullYear()+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+String(now.getDate()).padStart(2,'0')+' '+String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0')+':'+String(now.getSeconds()).padStart(2,'0')+tz;
+  page.drawText(signerName,{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
+  page.drawText('Date: '+sigDate,{x:sigTextX,y:sigLabelY+13,size:8,font,color:rgb(0,0,0)});
+  page.drawText('(Authorised Signatory)',{x:sigTextX,y:sigLabelY+2,size:9,font,color:rgb(0,0,0)});
   const outBytes=await outDoc.save();
   const outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
   await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes).catch(()=>{});
