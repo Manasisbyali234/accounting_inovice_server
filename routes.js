@@ -164,9 +164,10 @@ r.post('/reminders/send',auth('admin','accountant'),W(async(q,s)=>{if(!process.e
 // ---- sales entry (template upload + auto invoice generation)
 const {PDFDocument,rgb,StandardFonts}=require('pdf-lib');
 const fs=require('fs'),fsp=require('fs').promises;
-const sharp=require('sharp');
+let sharp;try{sharp=require('sharp')}catch{}
 
 const resizeSig=async data=>{
+ if(!sharp)return data; // skip resize if sharp unavailable (Vercel)
  const b64=data.split(',')[1],isPng=/png/.test(data);
  const buf=Buffer.from(b64,'base64');
  const resized=await sharp(buf).resize({width:260,height:90,fit:'inside'})[isPng?'png':'jpeg']({quality:85}).toBuffer();
