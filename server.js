@@ -1,5 +1,5 @@
 require('dotenv').config();
-const express=require('express'),mongoose=require('mongoose'),cors=require('cors'),path=require('path'),fs=require('fs');
+const express=require('express'),mongoose=require('mongoose'),path=require('path'),fs=require('fs');
 
 async function seedSignature(){
  const sigPath=path.join(__dirname,'..','client','public','signature.jpg');
@@ -15,9 +15,15 @@ const allowedOrigins=[
   'https://accounting-inovice-client.vercel.app',
   'http://localhost:5173'
 ].filter(Boolean).map(u=>u.replace(/\/$/,''));
-const corsOpts={origin:(o,cb)=>cb(null,!o||allowedOrigins.includes(o)?o:false),credentials:true};
-app.use(cors(corsOpts));
-app.options('*',cors(corsOpts));
+app.use((req,res,next)=>{
+  const o=req.headers.origin;
+  if(!o||allowedOrigins.includes(o))res.setHeader('Access-Control-Allow-Origin',o||'*');
+  res.setHeader('Access-Control-Allow-Credentials','true');
+  res.setHeader('Access-Control-Allow-Methods','GET,POST,PUT,PATCH,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers','Content-Type,Authorization');
+  if(req.method==='OPTIONS')return res.sendStatus(204);
+  next();
+});
 app.use(express.json({limit:'10mb'}));
 const uploadsDir=process.env.VERCEL?'/tmp':path.join(__dirname,'uploads');
 app.use('/uploads',express.static(uploadsDir));
@@ -36,6 +42,8 @@ async function connectDB(){
 
 // Serverless handler (Vercel)
 module.exports=async(req,res)=>{
+  // Handle CORS preflight before DB connect so OPTIONS never times out
+  if(req.method==='OPTIONS'){app(req,res);return;}
   await connectDB();
   app(req,res);
 };
