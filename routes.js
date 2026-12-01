@@ -1,6 +1,7 @@
 const r=require('express').Router(),jwt=require('jsonwebtoken'),bcrypt=require('bcryptjs'),multer=require('multer'),path=require('path');
 const {User,Party,Account,Item,Entry,Invoice,Log,Setting,SalesTemplate,GeneratedInvoice,ReimbursementBill}=require('./models');const {post,acc,balances}=require('./engine');
-const up=multer({storage:multer.diskStorage({destination:path.join(__dirname,'uploads'),filename:(q,f,cb)=>cb(null,Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
+const uploadsDir=path.join(__dirname,'uploads');
+const up=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
  fileFilter:(q,f,cb)=>cb(null,/pdf|image/.test(f.mimetype))});
 const W=fn=>(q,s,n)=>fn(q,s,n).catch(n);
 const SECRET=()=>process.env.JWT_SECRET||'dev';
@@ -218,7 +219,7 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
  const d=invoiceDate,dd=String(d.getDate()).padStart(2,'0'),mm=String(d.getMonth()+1).padStart(2,'0'),yyyy=d.getFullYear();
  const dateStr=`${dd}/${mm}/${yyyy}`;
  const p=updated.placement||{};
- const tplPath=path.join(__dirname,'uploads',t.file);
+ const tplPath=path.join(uploadsDir,t.file);
  const isPdf=/pdf/.test(t.mimeType);
  let outFilename;
  if(isPdf){
@@ -240,7 +241,7 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
   drawDigitalSig(page,font,p.sigX??380,p.sigY??475);
   const outBytes=await pdfDoc.save();
   outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
-  await fsp.writeFile(path.join(__dirname,'uploads',outFilename),outBytes);
+  await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes);
  }else{
   // Image template: client must have sent a pre-rendered PDF blob
   outFilename=t.file;
@@ -312,7 +313,7 @@ r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.si
   drawDigitalSig(page,font,p.sigX??380,p.sigY??475);
   const outBytes=await outDoc.save();
   const outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
-  await fsp.writeFile(path.join(__dirname,'uploads',outFilename),outBytes);
+  await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes);
   const gi=await GeneratedInvoice.create({templateId:t._id,invoiceNumber,invoiceDate,file:outFilename,createdBy:q.user.id});
   await log(q,'salesentry.generate',invoiceNumber);
   results.push({id:gi._id,invoiceNumber,invoiceDate,file:'/uploads/'+outFilename});

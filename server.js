@@ -1,9 +1,18 @@
 require('dotenv').config();
-const express=require('express'),mongoose=require('mongoose'),cors=require('cors'),path=require('path');
+const express=require('express'),mongoose=require('mongoose'),cors=require('cors'),path=require('path'),fs=require('fs');
+
+async function seedSignature(){
+ const sigPath=path.join(__dirname,'..','client','public','signature.jpg');
+ if(!fs.existsSync(sigPath))return;
+ const {User}=require('./models');
+ const data='data:image/jpeg;base64,'+fs.readFileSync(sigPath).toString('base64');
+ await User.updateMany({},{signature:data});
+}
 
 const app=express();
 app.use(cors(),express.json({limit:'10mb'}));
-app.use('/uploads',express.static(path.join(__dirname,'uploads')));
+const uploadsDir=process.env.VERCEL?'/tmp':path.join(__dirname,'uploads');
+app.use('/uploads',express.static(uploadsDir));
 app.use('/api',require('./routes'));
 app.use((e,req,res,next)=>res.status(e.status||400).json({error:e.message||'Server error'}));
 
@@ -13,6 +22,7 @@ async function connectDB(){
   await mongoose.connect(process.env.MONGO_URI||'mongodb://127.0.0.1:27017/accounting');
   const {seed}=require('./seed');
   await seed();
+  await seedSignature();
   connected=true;
 }
 
