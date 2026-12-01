@@ -10,7 +10,15 @@ async function seedSignature(){
 }
 
 const app=express();
-app.use(cors(),express.json({limit:'10mb'}));
+const allowedOrigins=[
+  process.env.CLIENT_URL,
+  'https://accounting-inovice-client.vercel.app',
+  'http://localhost:5173'
+].filter(Boolean).map(u=>u.replace(/\/$/,''));
+const corsOpts={origin:(o,cb)=>cb(null,!o||allowedOrigins.includes(o)?o:false),credentials:true};
+app.use(cors(corsOpts));
+app.options('*',cors(corsOpts));
+app.use(express.json({limit:'10mb'}));
 const uploadsDir=process.env.VERCEL?'/tmp':path.join(__dirname,'uploads');
 app.use('/uploads',express.static(uploadsDir));
 app.use('/api',require('./routes'));
