@@ -1,6 +1,6 @@
 const r=require('express').Router(),jwt=require('jsonwebtoken'),bcrypt=require('bcryptjs'),multer=require('multer'),path=require('path');
 const {User,Party,Account,Item,Entry,Invoice,Log,Setting,SalesTemplate,GeneratedInvoice,ReimbursementBill}=require('./models');const {post,acc,balances}=require('./engine');
-const uploadsDir=path.join(__dirname,'uploads');
+const uploadsDir=process.env.VERCEL?'/tmp':path.join(__dirname,'uploads');
 const up=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
  fileFilter:(q,f,cb)=>cb(null,/pdf|image/.test(f.mimetype))});
 const W=fn=>(q,s,n)=>fn(q,s,n).catch(n);
@@ -175,7 +175,7 @@ const resizeSig=async data=>{
  return `data:image/${isPng?'png':'jpeg'};base64,`+resized.toString('base64');
 };
 
-const upTemplate=multer({storage:multer.diskStorage({destination:path.join(__dirname,'uploads'),filename:(q,f,cb)=>cb(null,'tpl-'+Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
+const upTemplate=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,'tpl-'+Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
  fileFilter:(q,f,cb)=>cb(null,/pdf|image/.test(f.mimetype))});
 
 // Upload / replace template
@@ -268,7 +268,7 @@ function drawDigitalSig(page,font,x,y){
 }
 
 // Bulk generate: one invoice per page of uploaded PDF
-const upBulk=multer({storage:multer.diskStorage({destination:path.join(__dirname,'uploads'),filename:(q,f,cb)=>cb(null,'bulk-'+Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
+const upBulk=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,'bulk-'+Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
  fileFilter:(q,f,cb)=>cb(null,f.mimetype==='application/pdf')});
 
 r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.single('file'),W(async(q,s)=>{
