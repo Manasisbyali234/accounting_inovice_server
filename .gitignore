@@ -5,3 +5,6 @@ server.log
 *.jpg
 *.jpeg
 *.png
+
+.vercel
+.env*
