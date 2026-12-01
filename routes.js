@@ -1,0 +1,348 @@
+const r=require('express').Router(),jwt=require('jsonwebtoken'),bcrypt=require('bcryptjs'),multer=require('multer'),path=require('path');
+const {User,Party,Account,Item,Entry,Invoice,Log,Setting,SalesTemplate,GeneratedInvoice,ReimbursementBill}=require('./models');const {post,acc,balances}=require('./engine');
+const up=multer({storage:multer.diskStorage({destination:path.join(__dirname,'uploads'),filename:(q,f,cb)=>cb(null,Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
+ fileFilter:(q,f,cb)=>cb(null,/pdf|image/.test(f.mimetype))});
+const W=fn=>(q,s,n)=>fn(q,s,n).catch(n);
+const SECRET=()=>process.env.JWT_SECRET||'dev';
+const auth=(...roles)=>(q,s,n)=>{try{q.user=jwt.verify((q.headers.authorization||'').replace('Bearer ',''),SECRET());
+ if(roles.length&&!roles.includes(q.user.role))return s.status(403).json({error:'Forbidden'});n()}catch{s.status(401).json({error:'Login required'})}};
+const log=(q,action,detail)=>Log.create({user:q.user.id,action,detail});
+const file=q=>q.file?'/uploads/'+q.file.filename:undefined;
+const bal=a=>a.debit-a.credit;
+
+// ---- auth & admin
+r.post('/login',W(async(q,s)=>{const u=await User.findOne({email:q.body.email,active:true});
+ if(!u||!await bcrypt.compare(q.body.password,u.password))return s.status(401).json({error:'Invalid credentials'});
+ s.json({token:jwt.sign({id:u._id,role:u.role,name:u.name},SECRET(),{expiresIn:'12h'}),user:{name:u.name,role:u.role}})}));
+r.get('/users',auth('admin'),W(async(q,s)=>s.json(await User.find({},'-password'))));
+r.get('/users/me',auth(),W(async(q,s)=>{const u=await User.findById(q.user.id,'-password');s.json(u)}));
+r.post('/users',auth('admin'),W(async(q,s)=>{const u=await User.create({...q.body,password:await bcrypt.hash(q.body.password,10)});await log(q,'user.create',u.email);s.json({id:u._id})}));
+r.patch('/users/:id',auth('admin'),W(async(q,s)=>{const b={...q.body};if(b.password)b.password=await bcrypt.hash(b.password,10);s.json(await User.findByIdAndUpdate(q.params.id,b,{new:true,select:'-password'}))}));
+r.get('/logs',auth('admin'),W(async(q,s)=>s.json(await Log.find().sort('-createdAt').limit(100).populate('user','name'))));
+
+// ---- masters
+for(const [p,M] of [['parties',Party],['items',Item],['accounts',Account]]){
+ r.get('/'+p,auth(),W(async(q,s)=>s.json(await M.find(q.query.type?{type:q.query.type}:q.query.group?{group:q.query.group}:{}).sort('name'))));
+ r.put('/'+p+'/:id',auth('admin','accountant'),W(async(q,s)=>s.json(await M.findByIdAndUpdate(q.params.id,q.body,{new:true}))));
+}
+r.post('/items',auth('admin','accountant'),W(async(q,s)=>s.json(await Item.create(q.body))));
+r.post('/parties',auth('admin','accountant'),W(async(q,s)=>{const p=await Party.create(q.body);const ob=+q.body.openingBalance||0;
+ if(ob){const isC=p.type==='customer',a=await acc(isC?'Receivables':'Payables'),e=await acc('Opening Balance Equity');
+  await post({voucherType:'opening',narration:'Opening balance '+p.name,user:q.user.id,
+   lines:isC?[{account:a,party:p._id,debit:ob},{account:e,credit:ob}]:[{account:e,debit:ob},{account:a,party:p._id,credit:ob}]})}
+ s.json(p)}));
+// bank accounts / expense heads / other accounts. group: bank|expense
+r.post('/accounts',auth('admin','accountant'),W(async(q,s)=>{const b=q.body,type=b.group==='bank'?'asset':'expense';
+ const a=await Account.create({name:b.name,type,group:b.group,bankName:b.bankName,accountNo:b.accountNo,ifsc:b.ifsc});const ob=+b.openingBalance||0;
+ if(ob&&type==='asset')await post({voucherType:'opening',narration:'Opening '+a.name,user:q.user.id,lines:[{account:a._id,debit:ob},{account:await acc('Opening Balance Equity'),credit:ob}]});
+ s.json(a)}));
+
+// ---- sales & purchase invoices
+r.post('/invoices',auth('admin','accountant','staff'),up.single('file'),W(async(q,s)=>{
+ const b=q.body,amount=+b.amount,tax=+b.tax||0,total=amount+tax,sales=b.kind==='sales';
+ let expenses=[];try{expenses=JSON.parse(b.companyExpenses||'[]')}catch{expenses=[]}
+ const inv=await Invoice.create({...b,amount,tax,total,companyExpenses:expenses,file:file(q)});
+ const P=inv.party,rec=await acc(sales?'Receivables':'Payables');
+ await post({date:b.date,voucherType:sales?'sales':'purchase',ref:b.number,user:q.user.id,file:file(q),narration:b.description,
+  lines:sales?[{account:rec,party:P,debit:total},{account:await acc('Sales'),credit:amount},{account:await acc('GST Output'),credit:tax}]
+   :[{account:await acc('Purchases'),debit:amount},{account:await acc('GST Input'),debit:tax},{account:rec,party:P,credit:total}]});
+ await log(q,'invoice.create',b.kind+' '+b.number);s.json(inv)}));
+r.get('/invoices',auth(),W(async(q,s)=>{const f={};if(q.query.kind)f.kind=q.query.kind;if(q.query.status)f.status=q.query.status;
+ s.json(await Invoice.find(f).select('-signature').populate('party','name').sort('-date'))}));
+const status=i=>i.paid<=0?'outstanding':i.paid>=i.total?'paid':'partial';
+// payment: receipt (sales) / payment (purchase). deduction = TDS/other adjustments (sales only)
+r.post('/invoices/:id/payment',auth('admin','accountant'),W(async(q,s)=>{
+ const i=await Invoice.findById(q.params.id),amt=+q.body.amount,ded=+q.body.deduction||0,sales=i.kind==='sales';
+ if(amt<=0||i.paid+amt+ded>i.total+0.001)throw new Error('Invalid amount');
+ const rec=await acc(sales?'Receivables':'Payables'),bank=q.body.account;
+ await post({date:q.body.date,voucherType:sales?'receipt':'payment',ref:i.number,user:q.user.id,
+  lines:sales?[{account:bank,debit:amt},{account:await acc('TDS & Deductions'),debit:ded},{account:rec,party:i.party,credit:amt+ded}]
+   :[{account:rec,party:i.party,debit:amt},{account:bank,credit:amt}]});
+ i.paid+=amt+ded;i.status=status(i);await i.save();await log(q,'payment',i.number+' '+amt);s.json(i)}));
+r.post('/invoices/:id/refund',auth('admin','accountant'),W(async(q,s)=>{
+ const i=await Invoice.findById(q.params.id),amt=+q.body.amount;if(amt<=0||amt>i.paid)throw new Error('Invalid refund');
+ await post({date:q.body.date,voucherType:'refund',ref:i.number,user:q.user.id,
+  lines:[{account:await acc('Receivables'),party:i.party,debit:amt},{account:q.body.account,credit:amt}]});
+ i.paid-=amt;i.status=i.paid<=0?'refund':status(i);await i.save();s.json(i)}));
+r.delete('/invoices/:id',auth('admin'),W(async(q,s)=>{const i=await Invoice.findById(q.params.id);if(i.paid)throw new Error('Has payments; reverse first');
+ await Entry.deleteMany({ref:i.number,voucherType:i.kind});await i.deleteOne();s.json({ok:1})}));
+
+// ---- expenses
+r.post('/expenses',auth('admin','accountant','staff'),up.single('file'),W(async(q,s)=>{const b=q.body,amt=+b.amount;
+ s.json(await post({date:b.date,voucherType:'expense',ref:b.ref,narration:b.narration,user:q.user.id,file:file(q),
+  lines:[{account:b.head,debit:amt},{account:b.account,credit:amt}]}))}));
+
+// ---- bank & cash: deposit (cash->bank), withdrawal (bank->cash), transfer. NOT an expense.
+r.post('/bank/transfer',auth('admin','accountant'),W(async(q,s)=>{const {from,to,amount,date,ref}=q.body;if(from===to)throw new Error('Same account');
+ s.json(await post({date,voucherType:'transfer',ref,user:q.user.id,lines:[{account:to,debit:+amount},{account:from,credit:+amount}]}))}));
+
+// ---- reports
+r.get('/reports/ledger',auth(),W(async(q,s)=>{const {account,party,from,to}=q.query;const f={};if(from||to){f.date={};if(from)f.date.$gte=new Date(from);if(to)f.date.$lte=new Date(to)}
+ const es=await Entry.find(f).sort('date').lean();let run=0;const rows=[];
+ for(const e of es)for(const l of e.lines){if(account&&String(l.account)!==account)continue;if(party&&String(l.party)!==party)continue;
+  run+=l.debit-l.credit;rows.push({date:e.date,voucher:e.voucherNo,ref:e.ref,narration:e.narration,debit:l.debit,credit:l.credit,balance:run})}
+ s.json(rows)}));
+r.get('/reports/trial',auth(),W(async(q,s)=>{const b=(await balances(q.query)).map(a=>({account:a.name,debit:Math.max(bal(a),0),credit:Math.max(-bal(a),0)}));
+ s.json({rows:b,totalDebit:b.reduce((x,y)=>x+y.debit,0),totalCredit:b.reduce((x,y)=>x+y.credit,0)})}));
+const pl=async q=>{const b=await balances(q);const inc=b.filter(a=>a.type==='income').map(a=>({name:a.name,amount:-bal(a)}));
+ const exp=b.filter(a=>a.type==='expense').map(a=>({name:a.name,amount:bal(a)}));
+ const I=inc.reduce((x,y)=>x+y.amount,0),E=exp.reduce((x,y)=>x+y.amount,0);return {income:inc,expenses:exp,totalIncome:I,totalExpenses:E,netProfit:I-E}};
+r.get('/reports/pl',auth(),W(async(q,s)=>s.json(await pl(q.query))));
+r.get('/reports/balance-sheet',auth(),W(async(q,s)=>{const b=await balances({to:q.query.to});const p=await pl({to:q.query.to});
+ const assets=b.filter(a=>a.type==='asset').map(a=>({name:a.name,amount:bal(a)}));
+ const liab=b.filter(a=>a.type==='liability').map(a=>({name:a.name,amount:-bal(a)}));
+ const eq=b.filter(a=>a.type==='equity').map(a=>({name:a.name,amount:-bal(a)}));eq.push({name:'Current Profit',amount:p.netProfit});
+ const sum=x=>x.reduce((t,y)=>t+y.amount,0);s.json({assets,liabilities:liab,equity:eq,totalAssets:sum(assets),totalLiabilitiesEquity:sum(liab)+sum(eq)})}));
+r.get('/reports/outstanding',auth(),W(async(q,s)=>{const kind=q.query.kind||'sales';
+ s.json((await Invoice.find({kind,status:{$in:['outstanding','partial']},...(q.query.party?{party:q.query.party}:{})}).populate('party','name').sort('dueDate')).map(i=>({number:i.number,party:i.party?.name,dueDate:i.dueDate,total:i.total,paid:i.paid,balance:i.total-i.paid})))}));
+r.get('/reports/party-balances',auth(),W(async(q,s)=>{const t=q.query.type||'customer',a=await acc(t==='customer'?'Receivables':'Payables');
+ const es=await Entry.aggregate([{$unwind:'$lines'},{$match:{'lines.account':a}},{$group:{_id:'$lines.party',d:{$sum:'$lines.debit'},c:{$sum:'$lines.credit'}}}]);
+ const ps=await Party.find({type:t}).lean();s.json(ps.map(p=>{const x=es.find(e=>String(e._id)===String(p._id))||{d:0,c:0};return {name:p.name,balance:t==='customer'?x.d-x.c:x.c-x.d}}))}));
+r.get('/dashboard',auth(),W(async(q,s)=>{const b=await balances(),g=n=>b.filter(a=>a.group===n),sum=(x,f)=>x.reduce((t,a)=>t+f(a),0),now=new Date(),soon=new Date(now.getTime()+7*864e5);
+ const sales=sum(g('sales'),a=>a.credit-a.debit),purch=sum(g('purchase'),a=>a.debit-a.credit),exp=sum(g('expense'),bal)-purch;
+ const open={status:{$in:['outstanding','partial']}};
+ const monthly=await Entry.aggregate([{$unwind:'$lines'},{$lookup:{from:'accounts',localField:'lines.account',foreignField:'_id',as:'a'}},{$unwind:'$a'},
+  {$match:{'a.group':{$in:['sales','purchase','expense']}}},{$group:{_id:{m:{$month:'$date'},g:'$a.group'},v:{$sum:{$subtract:['$lines.credit','$lines.debit']}}}}]);
+ s.json({totalSales:sales,totalPurchases:purch,receivables:sum(g('receivable'),bal),payables:-sum(g('payable'),bal),
+  bank:sum(g('bank'),bal),cash:sum(g('cash'),bal),income:sales,expenses:purch+exp,netProfit:sales-purch-exp,monthly,
+  alerts:{overdueCustomers:await Invoice.countDocuments({...open,kind:'sales',dueDate:{$lt:now}}),
+   dueSoon:await Invoice.countDocuments({...open,kind:'sales',dueDate:{$gte:now,$lte:soon}}),
+   pendingSuppliers:await Invoice.countDocuments({...open,kind:'purchase'})}})}));
+// payment reminders: invoices whose due date is within each invoice's reminderDays
+r.get('/reminders',auth(),W(async(q,s)=>{const all=await Invoice.find({kind:'sales',status:{$in:['outstanding','partial']}}).populate('party','name mobile email');
+ s.json(all.filter(i=>i.dueDate&&(i.dueDate-Date.now())/864e5<=i.reminderDays))}));
+
+// ---- settings
+r.get('/settings',auth(),W(async(q,s)=>s.json(await Setting.findOne()||{})));
+r.put('/settings',auth('admin'),W(async(q,s)=>s.json(await Setting.findOneAndUpdate({},{company:q.body.company,address:q.body.address,gstin:q.body.gstin,financialYear:q.body.financialYear,invoicePrefix:q.body.invoicePrefix},{upsert:true,new:true}))));
+// ---- delete masters (only if unused) / reverse vouchers
+r.delete('/parties/:id',auth('admin'),W(async(q,s)=>{if(await Entry.exists({'lines.party':q.params.id,voucherType:{$ne:'opening'}}))throw new Error('Party has transactions');
+ await Entry.deleteMany({'lines.party':q.params.id,voucherType:'opening'});await Party.findByIdAndDelete(q.params.id);s.json({ok:1})}));
+r.delete('/accounts/:id',auth('admin'),W(async(q,s)=>{const a=await Account.findById(q.params.id);if(!['bank','expense'].includes(a.group))throw new Error('System account');
+ if(await Entry.exists({'lines.account':a._id,voucherType:{$ne:'opening'}}))throw new Error('Account has transactions');
+ await Entry.deleteMany({'lines.account':a._id,voucherType:'opening'});await a.deleteOne();s.json({ok:1})}));
+r.delete('/items/:id',auth('admin'),W(async(q,s)=>{await Item.findByIdAndDelete(q.params.id);s.json({ok:1})}));
+r.post('/entries/:id/reverse',auth('admin','accountant'),W(async(q,s)=>{const e=await Entry.findById(q.params.id);
+ if(!['expense','transfer'].includes(e.voucherType))throw new Error('Only expense/transfer can be reversed here; delete invoices or refund payments instead');
+ if(await Entry.exists({voucherType:'reversal',ref:e.voucherNo}))throw new Error('Already reversed');
+ s.json(await post({voucherType:'reversal',ref:e.voucherNo,narration:'Reversal of '+e.voucherNo,user:q.user.id,lines:e.lines.map(l=>({account:l.account,party:l.party,debit:l.credit,credit:l.debit}))}))}));
+r.get('/vouchers',auth(),W(async(q,s)=>s.json(await Entry.find(q.query.type?{voucherType:q.query.type}:{}).populate('lines.account','name').populate('lines.party','name').sort('-date').limit(200))));
+r.get('/invoices/:id',auth(),W(async(q,s)=>s.json(await Invoice.findById(q.params.id).populate('party'))));
+// ---- digital signature (stored per user; applied to an invoice only by admin/accountant)
+r.put('/signature',auth(),W(async(q,s)=>{let d=q.body.data;
+ if(d&&!/^data:image\/(png|jpeg);base64,/.test(d))throw new Error('PNG/JPG only');
+ if(d)d=await resizeSig(d);
+ await User.findByIdAndUpdate(q.user.id,{signature:d||null});s.json({ok:1})}));
+r.post('/invoices/:id/sign',auth('admin','accountant'),W(async(q,s)=>{const u=await User.findById(q.user.id);if(!u.signature)throw new Error('Upload your signature in Admin first');
+ const i=await Invoice.findByIdAndUpdate(q.params.id,{signature:u.signature,signedBy:u.name,signedAt:new Date()},{new:true});await log(q,'invoice.sign',i.number);s.json({ok:1})}));
+// ---- bank reconciliation
+r.get('/bank/reconcile',auth(),W(async(q,s)=>{const rows=[];for(const e of await Entry.find({'lines.account':q.query.account}).sort('date').lean())for(const l of e.lines)
+ if(String(l.account)===q.query.account)rows.push({entry:e._id,date:e.date?.toISOString().slice(0,10),voucher:e.voucherNo,ref:e.ref,debit:l.debit,credit:l.credit,cleared:!!l.cleared});s.json(rows)}));
+r.post('/bank/reconcile',auth('admin','accountant'),W(async(q,s)=>{await Entry.updateOne({_id:q.body.entry,'lines.account':q.body.account},{$set:{'lines.$.cleared':!!q.body.cleared}});s.json({ok:1})}));
+// ---- cash flow statement (cash+bank movement by activity; internal transfers & opening excluded)
+r.get('/reports/cashflow',auth(),W(async(q,s)=>{const ids=(await Account.find({group:{$in:['bank','cash']}})).map(a=>String(a._id)),f={};
+ if(q.query.from||q.query.to){f.date={};if(q.query.from)f.date.$gte=new Date(q.query.from);if(q.query.to)f.date.$lte=new Date(q.query.to)}
+ const g={};for(const e of await Entry.find(f).lean())if(!['transfer','opening'].includes(e.voucherType))for(const l of e.lines)if(ids.includes(String(l.account)))g[e.voucherType]=(g[e.voucherType]||0)+l.debit-l.credit;
+ const rows=Object.entries(g).map(([activity,amount])=>({activity,amount}));s.json({rows,netCashFlow:rows.reduce((t,x)=>t+x.amount,0)})}));
+// ---- extra dashboard charts
+r.get('/dashboard/charts',auth(),W(async(q,s)=>{const A={};(await Account.find().lean()).forEach(a=>A[a._id]=a);
+ const yr=+q.query.year||new Date().getFullYear(),months=Array.from({length:12},(_,i)=>({m:i+1,income:0,expenses:0,profit:0,balance:0})),exp={};let run=0;
+ for(const e of await Entry.find().sort('date').lean()){const d=new Date(e.date);if(d.getFullYear()>yr)continue;const m=months[d.getMonth()],cur=d.getFullYear()===yr;
+  for(const l of e.lines){const a=A[l.account],dr=l.debit-l.credit;
+   if(cur&&a.type==='income')m.income-=dr;if(cur&&a.type==='expense'){m.expenses+=dr;if(a.group==='expense')exp[a.name]=(exp[a.name]||0)+dr}
+   if(['bank','cash'].includes(a.group)){if(cur)m.balance+=dr;else run+=dr}}}
+ months.forEach(m=>{m.profit=m.income-m.expenses;run+=m.balance;m.balance=run});
+ const out=async kind=>Object.entries((await Invoice.find({kind,status:{$in:['outstanding','partial']}}).populate('party','name')).reduce((o,i)=>{const n=i.party?.name||'?';o[n]=(o[n]||0)+i.total-i.paid;return o},{})).map(([name,value])=>({name,value}));
+ s.json({months,customers:await out('sales'),suppliers:await out('purchase'),expenses:Object.entries(exp).map(([name,value])=>({name,value}))})}));
+// ---- send reminder emails (needs SMTP_* in .env)
+r.post('/reminders/send',auth('admin','accountant'),W(async(q,s)=>{if(!process.env.SMTP_HOST)throw new Error('Set SMTP_* in server/.env');
+ const t=require('nodemailer').createTransport({host:process.env.SMTP_HOST,port:+process.env.SMTP_PORT||587,auth:{user:process.env.SMTP_USER,pass:process.env.SMTP_PASS}});let n=0;
+ for(const i of await Invoice.find({kind:'sales',status:{$in:['outstanding','partial']}}).populate('party','name email'))
+  if(i.party?.email&&i.dueDate&&(i.dueDate-Date.now())/864e5<=i.reminderDays){await t.sendMail({from:process.env.SMTP_USER,to:i.party.email,subject:'Payment reminder: invoice '+i.number,
+   text:`Dear ${i.party.name}, invoice ${i.number} has a balance of Rs ${i.total-i.paid} due on ${i.dueDate.toISOString().slice(0,10)}. Please arrange payment.`});n++}
+ s.json({sent:n})}));
+// ---- sales entry (template upload + auto invoice generation)
+const {PDFDocument,rgb,StandardFonts}=require('pdf-lib');
+const fs=require('fs'),fsp=require('fs').promises;
+const sharp=require('sharp');
+
+const resizeSig=async data=>{
+ const b64=data.split(',')[1],isPng=/png/.test(data);
+ const buf=Buffer.from(b64,'base64');
+ const resized=await sharp(buf).resize({width:260,height:90,fit:'inside'})[isPng?'png':'jpeg']({quality:85}).toBuffer();
+ return `data:image/${isPng?'png':'jpeg'};base64,`+resized.toString('base64');
+};
+
+const upTemplate=multer({storage:multer.diskStorage({destination:path.join(__dirname,'uploads'),filename:(q,f,cb)=>cb(null,'tpl-'+Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
+ fileFilter:(q,f,cb)=>cb(null,/pdf|image/.test(f.mimetype))});
+
+// Upload / replace template
+r.post('/sales-entry/template',auth('admin','accountant'),upTemplate.single('file'),W(async(q,s)=>{
+ if(!q.file)throw new Error('File required');
+ const existing=await SalesTemplate.findOne();
+ const counter=existing?.counter||0,year=existing?.year||new Date().getFullYear();
+ await SalesTemplate.deleteMany({});
+ const t=await SalesTemplate.create({file:q.file.filename,mimeType:q.file.mimetype,prefix:q.body.prefix||'INV',counter,year});
+ s.json({id:t._id,file:'/uploads/'+t.file,mimeType:t.mimeType,counter:t.counter,prefix:t.prefix,year:t.year,placement:t.placement})}));
+
+// Save placement coordinates
+r.put('/sales-entry/template/placement',auth('admin','accountant'),W(async(q,s)=>{
+ const t=await SalesTemplate.findOne();if(!t)throw new Error('No template');
+ const p=q.body;
+ const rowH=+p.rowHeight||16;
+ const colonX=+p.colonX||((+p.valueX||0)-20);
+ const placement={numX:+p.valueX,numY:+p.numY,dateX:+p.valueX,dateY:+p.dateY||(+p.numY-rowH),colonX,valueX:+p.valueX,rowHeight:rowH,sigX:+p.sigX,sigY:+p.sigY,sigW:+p.sigW||200,sigH:+p.sigH||30};
+ await SalesTemplate.findByIdAndUpdate(t._id,{placement});
+ s.json({ok:1,placement})}));
+
+// Get current template info
+r.get('/sales-entry/template',auth(),W(async(q,s)=>{
+ const t=await SalesTemplate.findOne();
+ if(!t)return s.json(null);
+ s.json({id:t._id,file:'/uploads/'+t.file,mimeType:t.mimeType,counter:t.counter,prefix:t.prefix,year:t.year,placement:t.placement})}));
+
+// Generate invoice from template — uses saved placement coords, year-aware serial
+r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>{
+ const t=await SalesTemplate.findOne();if(!t)throw new Error('No template uploaded yet');
+ const thisYear=new Date().getFullYear();
+ // Reset counter when year changes
+ if(t.year!==thisYear)await SalesTemplate.findByIdAndUpdate(t._id,{$set:{counter:0,year:thisYear}});
+ const updated=await SalesTemplate.findByIdAndUpdate(
+  t._id,
+  {$inc:{counter:1}},
+  {new:true}
+ );
+ const invoiceNumber=`${updated.prefix}/${updated.year}-${String(updated.counter).padStart(4,'0')}`;
+ const invoiceDate=new Date();
+ const d=invoiceDate,dd=String(d.getDate()).padStart(2,'0'),mm=String(d.getMonth()+1).padStart(2,'0'),yyyy=d.getFullYear();
+ const dateStr=`${dd}/${mm}/${yyyy}`;
+ const p=updated.placement||{};
+ const tplPath=path.join(__dirname,'uploads',t.file);
+ const isPdf=/pdf/.test(t.mimeType);
+ let outFilename;
+ if(isPdf){
+  const pdfBytes=await fsp.readFile(tplPath);
+  const pdfDoc=await PDFDocument.load(pdfBytes);
+  const page=pdfDoc.getPages()[0];
+  const font=await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const vx=p.valueX??p.numX;
+  const cx=p.colonX??(vx-20);
+  const rowH2=p.rowHeight||16;
+  const dateY=p.dateY??p.numY-rowH2;
+  // Row 1: colon + Invoice No
+  page.drawText(':',{x:cx,y:p.numY,size:10,font,color:rgb(0,0,0)});
+  page.drawText(invoiceNumber,{x:vx,y:p.numY,size:10,font,color:rgb(0,0,0)});
+  // Row 2: colon + Invoice Date
+  page.drawText(':',{x:cx,y:dateY,size:10,font,color:rgb(0,0,0)});
+  page.drawText(dateStr,{x:vx,y:dateY,size:10,font,color:rgb(0,0,0)});
+  // Digital signature block above (Authorised Signatory) at Y≈443
+  drawDigitalSig(page,font,p.sigX??380,p.sigY??475);
+  const outBytes=await pdfDoc.save();
+  outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
+  await fsp.writeFile(path.join(__dirname,'uploads',outFilename),outBytes);
+ }else{
+  // Image template: client must have sent a pre-rendered PDF blob
+  outFilename=t.file;
+ }
+ const gi=await GeneratedInvoice.create({templateId:t._id,invoiceNumber,invoiceDate,file:outFilename,createdBy:q.user.id});
+ await log(q,'salesentry.generate',invoiceNumber);
+ s.json({id:gi._id,invoiceNumber,invoiceDate,file:'/uploads/'+outFilename,isPdf});
+}));
+
+// List generated invoices
+r.get('/sales-entry/invoices',auth(),W(async(q,s)=>{
+ s.json(await GeneratedInvoice.find().sort('-createdAt').limit(100).populate('createdBy','name'))}));
+
+// Draw digital signature block above existing (Authorised Signatory) in the template
+function drawDigitalSig(page,font,x,y){
+ const lx=x,rx=x+90;
+ // Left: name
+ page.drawText('Chidanand Mudkavi',{x:lx,y:y+14,size:7,font,color:rgb(0,0,0)});
+ // Right: digitally signed block
+ page.drawText('Digitally signed by',{x:rx,y:y+14,size:6.5,font,color:rgb(0,0,0)});
+ page.drawText('Chidanand Mudkavi',{x:rx,y:y+6,size:6.5,font,color:rgb(0,0,0)});
+ page.drawText('Date: 2026.11.02 13:48:49',{x:rx,y:y-2,size:6,font,color:rgb(0,0,0)});
+ page.drawText("+05'30'",{x:rx,y:y-10,size:6,font,color:rgb(0,0,0)});
+}
+
+// Bulk generate: one invoice per page of uploaded PDF
+const upBulk=multer({storage:multer.diskStorage({destination:path.join(__dirname,'uploads'),filename:(q,f,cb)=>cb(null,'bulk-'+Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
+ fileFilter:(q,f,cb)=>cb(null,f.mimetype==='application/pdf')});
+
+r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.single('file'),W(async(q,s)=>{
+ if(!q.file)throw new Error('PDF required');
+ const t=await SalesTemplate.findOne();if(!t)throw new Error('No template uploaded yet');
+ const srcBytes=await fsp.readFile(q.file.path);
+ const srcDoc=await PDFDocument.load(srcBytes);
+ const pageCount=srcDoc.getPageCount();
+ if(pageCount<1)throw new Error('Empty PDF');
+ const thisYear=new Date().getFullYear();
+ // If year rolled over, reset counter to 0 first so $inc starts fresh
+ if(t.year!==thisYear)await SalesTemplate.findByIdAndUpdate(t._id,{$set:{counter:0,year:thisYear}});
+ // Atomically reserve pageCount sequential numbers
+ const updated=await SalesTemplate.findByIdAndUpdate(
+  t._id,
+  {$inc:{counter:pageCount}},
+  {new:true}
+ );
+ const startCounter=updated.counter-pageCount+1;
+ const p=updated.placement||{};
+ const invoiceDate=new Date();
+ const d=invoiceDate;
+ const dateStr=String(d.getDate()).padStart(2,'0')+'/'+String(d.getMonth()+1).padStart(2,'0')+'/'+d.getFullYear();
+ const results=[];
+ for(let i=0;i<pageCount;i++){
+  const counter=startCounter+i;
+  const invoiceNumber=`${updated.prefix}/${updated.year}-${String(counter).padStart(4,'0')}`;
+  // Create a new single-page PDF from the source page
+  const outDoc=await PDFDocument.create();
+  const [copiedPage]=await outDoc.copyPages(srcDoc,[i]);
+  outDoc.addPage(copiedPage);
+  const page=outDoc.getPages()[0];
+  const font=await outDoc.embedFont(StandardFonts.HelveticaBold);
+  const vx=p.valueX??p.numX;
+  const cx=p.colonX??(vx-20);
+  const rowH2=p.rowHeight||16;
+  const dateY=p.dateY??p.numY-rowH2;
+  page.drawText(':',{x:cx,y:p.numY,size:10,font,color:rgb(0,0,0)});
+  page.drawText(invoiceNumber,{x:vx,y:p.numY,size:10,font,color:rgb(0,0,0)});
+  page.drawText(':',{x:cx,y:dateY,size:10,font,color:rgb(0,0,0)});
+  page.drawText(dateStr,{x:vx,y:dateY,size:10,font,color:rgb(0,0,0)});
+  drawDigitalSig(page,font,p.sigX??380,p.sigY??475);
+  const outBytes=await outDoc.save();
+  const outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
+  await fsp.writeFile(path.join(__dirname,'uploads',outFilename),outBytes);
+  const gi=await GeneratedInvoice.create({templateId:t._id,invoiceNumber,invoiceDate,file:outFilename,createdBy:q.user.id});
+  await log(q,'salesentry.generate',invoiceNumber);
+  results.push({id:gi._id,invoiceNumber,invoiceDate,file:'/uploads/'+outFilename});
+ }
+ // Clean up uploaded bulk file
+ await fsp.unlink(q.file.path).catch(()=>{});
+ s.json(results);
+}));
+
+// ---- reimbursement bills
+r.get('/reimbursement-bills',auth(),W(async(q,s)=>s.json(await ReimbursementBill.find().sort('-createdAt').limit(200))));
+r.get('/reimbursement-bills/:id',auth(),W(async(q,s)=>s.json(await ReimbursementBill.findById(q.params.id))));
+r.post('/reimbursement-bills',auth('admin','accountant','staff'),W(async(q,s)=>{
+ const b=q.body;
+ // auto bill number: RB/YYYY-NNNN
+ const yr=new Date().getFullYear();
+ const last=await ReimbursementBill.findOne({billNumber:{$regex:`^RB/${yr}-`}}).sort('-billNumber');
+ let seq=1;
+ if(last){const m=last.billNumber.match(/(\d+)$/);if(m)seq=+m[1]+1;}
+ const billNumber=`RB/${yr}-${String(seq).padStart(4,'0')}`;
+ const bill=await ReimbursementBill.create({...b,billNumber,billDate:b.billDate||new Date(),createdBy:q.user.id});
+ await log(q,'reimbursement.create',billNumber);
+ s.json(bill)}));
+r.put('/reimbursement-bills/:id',auth('admin','accountant','staff'),W(async(q,s)=>{
+ const bill=await ReimbursementBill.findByIdAndUpdate(q.params.id,q.body,{new:true});
+ s.json(bill)}));
+r.delete('/reimbursement-bills/:id',auth('admin'),W(async(q,s)=>{
+ await ReimbursementBill.findByIdAndDelete(q.params.id);s.json({ok:1})}));
+r.post('/reimbursement-bills/:id/sign',auth('admin','accountant'),W(async(q,s)=>{
+ const u=await User.findById(q.user.id);
+ const bill=await ReimbursementBill.findByIdAndUpdate(q.params.id,{signedBy:u.name,signedAt:new Date(),status:'generated'},{new:true});
+ await log(q,'reimbursement.sign',bill.billNumber);s.json(bill)}));
+
+module.exports=r;
