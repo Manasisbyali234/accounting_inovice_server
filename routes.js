@@ -178,13 +178,19 @@ const resizeSig=async data=>{
 const upTemplate=multer({storage:multer.memoryStorage(),
  fileFilter:(q,f,cb)=>cb(null,/pdf|image/.test(f.mimetype)),limits:{fileSize:4*1024*1024}});
 
-// Serve template file bytes directly from MongoDB (avoids /tmp ephemerality)
+// Serve template file bytes directly from MongoDB — no auth required (loaded in iframe)
 r.get('/sales-entry/template/file',W(async(q,s)=>{
  const t=await SalesTemplate.findOne();
  if(!t)return s.status(404).json({error:'No template'});
- if(t.fileData){s.setHeader('Content-Type',t.mimeType||'application/pdf');return s.send(t.fileData.buffer||Buffer.from(t.fileData));}
+ if(t.fileData){
+  const buf=Buffer.isBuffer(t.fileData)?t.fileData:Buffer.from(t.fileData);
+  s.setHeader('Content-Type','application/pdf');
+  s.setHeader('Content-Disposition','inline; filename="template.pdf"');
+  s.setHeader('Content-Length',buf.length);
+  return s.end(buf);
+ }
  const fp=path.join(uploadsDir,t.file);
- if(fs.existsSync(fp)){s.setHeader('Content-Type',t.mimeType||'application/pdf');return s.sendFile(fp);}
+ if(fs.existsSync(fp)){s.setHeader('Content-Type','application/pdf');s.setHeader('Content-Disposition','inline; filename="template.pdf"');return s.sendFile(fp);}
  s.status(404).json({error:'Template file not found; please re-upload'})}));
 
 // Upload / replace template
@@ -204,8 +210,10 @@ r.put('/sales-entry/template/placement',auth('admin','accountant'),W(async(q,s)=
  const t=await SalesTemplate.findOne();if(!t)throw new Error('No template');
  const p=q.body;
  const rowH=+p.rowHeight||16;
- const colonX=+p.colonX||((+p.valueX||0)-20);
- const placement={numX:+p.valueX,numY:+p.numY,dateX:+p.valueX,dateY:+p.dateY||(+p.numY-rowH),colonX,valueX:+p.valueX,rowHeight:rowH,sigX:+p.sigX,sigY:+p.sigY,sigW:+p.sigW||200,sigH:+p.sigH||30};
+ const vx=+p.valueX||0;
+ const colonX=+p.colonX||(vx-8);
+ const labelX=+p.labelX||(vx-120);
+ const placement={numX:vx,numY:+p.numY,dateX:vx,dateY:+p.dateY||(+p.numY-rowH),colonX,labelX,valueX:vx,rowHeight:rowH,sigX:+p.sigX,sigY:+p.sigY,sigW:+p.sigW||200,sigH:+p.sigH||30};
  await SalesTemplate.findByIdAndUpdate(t._id,{placement});
  s.json({ok:1,placement})}));
 
@@ -238,7 +246,7 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
   let pdfBytes;
   if(process.env.VERCEL){
    if(!t.fileData)throw new Error('Template file not found; please re-upload the template');
-   pdfBytes=t.fileData.buffer||Buffer.from(t.fileData);
+   pdfBytes=Buffer.isBuffer(t.fileData)?t.fileData:Buffer.from(t.fileData);
   }else{
    pdfBytes=await fsp.readFile(tplPath);
   }
@@ -246,17 +254,26 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
   const page=pdfDoc.getPages()[0];
   const font=await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const vx=p.valueX??p.numX;
-  const cx=p.colonX??(vx-20);
+  const labelX=p.labelX??(vx-120);
+  const colonX=p.colonX??(vx-8);
   const rowH2=p.rowHeight||16;
   const dateY=p.dateY??p.numY-rowH2;
-  // Row 1: colon + Invoice No
-  page.drawText(':',{x:cx,y:p.numY,size:10,font,color:rgb(0,0,0)});
+  // White-out the label+colon+value area for both rows to remove template's pre-printed text
+  const clearW=vx-labelX+160,clearH=rowH2+4;
+  page.drawRectangle({x:labelX-2,y:dateY-4,width:clearW,height:clearH*2+4,color:rgb(1,1,1),opacity:1});
+  // Row 1: Invoice No.
+  page.drawText('Invoice No.',{x:labelX,y:p.numY,size:10,font,color:rgb(0,0,0)});
+  page.drawText(':',{x:colonX,y:p.numY,size:10,font,color:rgb(0,0,0)});
   page.drawText(invoiceNumber,{x:vx,y:p.numY,size:10,font,color:rgb(0,0,0)});
-  // Row 2: colon + Invoice Date
-  page.drawText(':',{x:cx,y:dateY,size:10,font,color:rgb(0,0,0)});
+  // Row 2: Invoice Date
+  page.drawText('Invoice Date',{x:labelX,y:dateY,size:10,font,color:rgb(0,0,0)});
+  page.drawText(':',{x:colonX,y:dateY,size:10,font,color:rgb(0,0,0)});
   page.drawText(dateStr,{x:vx,y:dateY,size:10,font,color:rgb(0,0,0)});
-  // Digital signature block above (Authorised Signatory) at Y≈443
-  drawDigitalSig(page,font,p.sigX??380,p.sigY??475);
+  // Draw name+date directly above the existing '(Authorised Signatory)' label
+  const sigTextX=p.sigX&&p.sigX>52?p.sigX:52;
+  const sigLabelY=p.sigY&&p.sigY>100?p.sigY:443;
+  page.drawText('Chidanand Mudkavi',{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
+  page.drawText("Date: 2026.11.02 13:48:49+05'30'",{x:sigTextX,y:sigLabelY+12,size:9,font,color:rgb(0,0,0)});
   const outBytes=await pdfDoc.save();
   outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
   await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes).catch(()=>{});
@@ -272,25 +289,25 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
 }));
 
 // Serve generated invoice file by ID from MongoDB
+r.get('/sales-entry/generated',auth(),W(async(q,s)=>{
+ const list=await GeneratedInvoice.find().sort('-invoiceDate').limit(200).populate('createdBy','name');
+ s.json(list);
+}));
 r.get('/sales-entry/invoice-file/:id',W(async(q,s)=>{
  const gi=await GeneratedInvoice.findById(q.params.id);
  if(!gi)return s.status(404).json({error:'Not found'});
- if(gi.fileData){s.setHeader('Content-Type','application/pdf');s.setHeader('Content-Disposition','inline;filename="'+gi.file+'"');return s.send(gi.fileData.buffer||Buffer.from(gi.fileData));}
+ const disp=(q.query.dl?'attachment':'inline')+'; filename="'+gi.file+'"';
+ if(gi.fileData){
+  const buf=Buffer.isBuffer(gi.fileData)?gi.fileData:Buffer.from(gi.fileData);
+  s.setHeader('Content-Type','application/pdf');
+  s.setHeader('Content-Disposition',disp);
+  s.setHeader('Content-Length',buf.length);
+  return s.end(buf);
+ }
  const fp=path.join(uploadsDir,gi.file);
- if(fs.existsSync(fp))return s.sendFile(fp);
+ if(fs.existsSync(fp)){s.setHeader('Content-Disposition',disp);return s.sendFile(fp);}
  s.status(404).json({error:'File not found; please regenerate'})}));
 
-// Draw digital signature block above existing (Authorised Signatory) in the template
-function drawDigitalSig(page,font,x,y){
- const lx=x,rx=x+90;
- // Left: name
- page.drawText('Chidanand Mudkavi',{x:lx,y:y+14,size:7,font,color:rgb(0,0,0)});
- // Right: digitally signed block
- page.drawText('Digitally signed by',{x:rx,y:y+14,size:6.5,font,color:rgb(0,0,0)});
- page.drawText('Chidanand Mudkavi',{x:rx,y:y+6,size:6.5,font,color:rgb(0,0,0)});
- page.drawText('Date: 2026.11.02 13:48:49',{x:rx,y:y-2,size:6,font,color:rgb(0,0,0)});
- page.drawText("+05'30'",{x:rx,y:y-10,size:6,font,color:rgb(0,0,0)});
-}
 
 // Bulk generate: one invoice per page of uploaded PDF
 const upBulk=multer({storage:multer.memoryStorage(),
@@ -328,14 +345,26 @@ r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.si
   const page=outDoc.getPages()[0];
   const font=await outDoc.embedFont(StandardFonts.HelveticaBold);
   const vx=p.valueX??p.numX;
-  const cx=p.colonX??(vx-20);
+  const labelX=p.labelX??(vx-120);
+  const colonX=p.colonX??(vx-8);
   const rowH2=p.rowHeight||16;
   const dateY=p.dateY??p.numY-rowH2;
-  page.drawText(':',{x:cx,y:p.numY,size:10,font,color:rgb(0,0,0)});
+  // White-out the label+colon+value area for both rows
+  const clearW=vx-labelX+160,clearH=rowH2+4;
+  page.drawRectangle({x:labelX-2,y:dateY-4,width:clearW,height:clearH*2+4,color:rgb(1,1,1),opacity:1});
+  // Row 1: Invoice No.
+  page.drawText('Invoice No.',{x:labelX,y:p.numY,size:10,font,color:rgb(0,0,0)});
+  page.drawText(':',{x:colonX,y:p.numY,size:10,font,color:rgb(0,0,0)});
   page.drawText(invoiceNumber,{x:vx,y:p.numY,size:10,font,color:rgb(0,0,0)});
-  page.drawText(':',{x:cx,y:dateY,size:10,font,color:rgb(0,0,0)});
+  // Row 2: Invoice Date
+  page.drawText('Invoice Date',{x:labelX,y:dateY,size:10,font,color:rgb(0,0,0)});
+  page.drawText(':',{x:colonX,y:dateY,size:10,font,color:rgb(0,0,0)});
   page.drawText(dateStr,{x:vx,y:dateY,size:10,font,color:rgb(0,0,0)});
-  drawDigitalSig(page,font,p.sigX??380,p.sigY??475);
+  // Draw name+date directly above the existing '(Authorised Signatory)' label
+  const sigTextX=p.sigX&&p.sigX>52?p.sigX:52;
+  const sigLabelY=p.sigY&&p.sigY>100?p.sigY:443;
+  page.drawText('Chidanand Mudkavi',{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
+  page.drawText("Date: 2026.11.02 13:48:49+05'30'",{x:sigTextX,y:sigLabelY+12,size:9,font,color:rgb(0,0,0)});
   const outBytes=await outDoc.save();
   const outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
   await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes).catch(()=>{});
