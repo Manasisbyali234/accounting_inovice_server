@@ -42,9 +42,17 @@ async function connectDB(){
 
 // Serverless handler (Vercel)
 module.exports=async(req,res)=>{
-  // Handle CORS preflight before DB connect so OPTIONS never times out
-  if(req.method==='OPTIONS'){app(req,res);return;}
-  await connectDB();
+  res.setHeader('Access-Control-Allow-Origin',req.headers.origin||'*');
+  res.setHeader('Access-Control-Allow-Credentials','true');
+  res.setHeader('Access-Control-Allow-Methods','GET,POST,PUT,PATCH,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers','Content-Type,Authorization');
+  if(req.method==='OPTIONS')return res.status(204).end();
+  try{
+    await connectDB();
+  }catch(e){
+    console.error('DB connect failed:',e.message);
+    return res.status(500).json({error:'DB connection failed: '+e.message});
+  }
   app(req,res);
 };
 
