@@ -272,8 +272,9 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
   // Draw name+date directly above the existing '(Authorised Signatory)' label
   const sigTextX=p.sigX&&p.sigX>52?p.sigX:52;
   const sigLabelY=p.sigY&&p.sigY>100?p.sigY:443;
+  page.drawRectangle({x:sigTextX-2,y:sigLabelY+8,width:220,height:24,color:rgb(1,1,1),opacity:1});
   const signerName=q.user.name||'';
-  const now=new Date(),sigDate=String(now.getDate()).padStart(2,'0')+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+now.getFullYear();
+  const now=new Date(),sigDate=now.getFullYear()+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+String(now.getDate()).padStart(2,'0');
   if(signerName)page.drawText(signerName,{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
   if(signerName)page.drawText('Date: '+sigDate,{x:sigTextX,y:sigLabelY+12,size:9,font,color:rgb(0,0,0)});
   const outBytes=await pdfDoc.save();
@@ -365,8 +366,9 @@ r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.si
   // Draw name+date directly above the existing '(Authorised Signatory)' label
   const sigTextX=p.sigX&&p.sigX>52?p.sigX:52;
   const sigLabelY=p.sigY&&p.sigY>100?p.sigY:443;
+  page.drawRectangle({x:sigTextX-2,y:sigLabelY+8,width:220,height:24,color:rgb(1,1,1),opacity:1});
   const signerName=q.user.name||'';
-  const now=new Date(),sigDate=String(now.getDate()).padStart(2,'0')+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+now.getFullYear();
+  const now=new Date(),sigDate=now.getFullYear()+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+String(now.getDate()).padStart(2,'0');
   if(signerName)page.drawText(signerName,{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
   if(signerName)page.drawText('Date: '+sigDate,{x:sigTextX,y:sigLabelY+12,size:9,font,color:rgb(0,0,0)});
   const outBytes=await outDoc.save();
