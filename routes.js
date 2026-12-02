@@ -167,6 +167,27 @@ const {PDFDocument,rgb,StandardFonts}=require('pdf-lib');
 const fs=require('fs'),fsp=require('fs').promises;
 let sharp;try{sharp=require('sharp')}catch{}
 
+// Actual coordinates measured from the real template PDF content stream:
+//   Invoice.No.  label x=307.55  colon x=420.95  y=705.75
+//   Invoice.Date label x=307.55  colon x=420.95  y=693.75
+// Colon glyph (~5pt wide at 10pt) right edge â‰ˆ 426pt â†’ value starts at 432pt.
+// These are the HARD defaults used when no placement is saved.
+const PDF_DEFAULTS={valueX:432,numY:705.75,dateY:693.75};
+
+function stampPage(page,font,p,invoiceNumber,dateStr){
+ // Use saved valueX; fall back to measured default. NEVER use colonX as the text X.
+ const tx=+(p.valueX||p.numX||PDF_DEFAULTS.valueX);
+ const numY=+(p.numY||PDF_DEFAULTS.numY);
+ const dateY=+(p.dateY||PDF_DEFAULTS.dateY);
+ // Single drawText per value â€” no rectangles, no backgrounds.
+ page.drawText(invoiceNumber,{x:tx,y:numY,size:10,font,color:rgb(0,0,0)});
+ page.drawText(dateStr,{x:tx,y:dateY,size:10,font,color:rgb(0,0,0)});
+ // Digital signature lines above (Authorised Signatory) at Y=443
+ page.drawText('Chidanand Mudakavi',{x:52.45,y:479,size:8,font,color:rgb(0,0,0)});
+ page.drawText('Digitally signed by: Chidanand Mudakavi',{x:52.45,y:467,size:7,font,color:rgb(0,0,0)});
+ page.drawText("Date: 2026.11.03 13:24:40 +05'30'",{x:52.45,y:455,size:7,font,color:rgb(0,0,0)});
+}
+
 const resizeSig=async data=>{
  if(!sharp)return data; // skip resize if sharp unavailable (Vercel)
  const b64=data.split(',')[1],isPng=/png/.test(data);
@@ -178,7 +199,7 @@ const resizeSig=async data=>{
 const upTemplate=multer({storage:multer.memoryStorage(),
  fileFilter:(q,f,cb)=>cb(null,/pdf|image/.test(f.mimetype)),limits:{fileSize:4*1024*1024}});
 
-// Serve template file bytes directly from MongoDB — no auth required (loaded in iframe)
+// Serve template file bytes directly from MongoDB â€” no auth required (loaded in iframe)
 r.get('/sales-entry/template/file',W(async(q,s)=>{
  const t=await SalesTemplate.findOne();
  if(!t)return s.status(404).json({error:'No template'});
@@ -209,13 +230,11 @@ r.post('/sales-entry/template',auth('admin','accountant'),upTemplate.single('fil
 r.put('/sales-entry/template/placement',auth('admin','accountant'),W(async(q,s)=>{
  const t=await SalesTemplate.findOne();if(!t)throw new Error('No template');
  const p=q.body;
- const rowH=+p.rowHeight||16;
- const vx=+p.valueX||0;
- const colonX=+p.colonX||(vx-8);
- const labelX=+p.labelX||(vx-120);
- const placement={numX:vx,numY:+p.numY,dateX:vx,dateY:+p.dateY||(+p.numY-rowH),colonX,labelX,valueX:vx,rowHeight:rowH,sigX:+p.sigX,sigY:+p.sigY,sigW:+p.sigW||200,sigH:+p.sigH||30};
+ const placement={labelX:+p.labelX||307,colonX:+p.colonX||420.95,valueX:+p.valueX||432,numX:+p.valueX||432,numY:+p.numY||705.75,dateX:+p.valueX||432,dateY:+p.dateY||693.75,rowHeight:+p.rowHeight||12,sigX:+p.sigX||52,sigY:+p.sigY||443,sigW:+p.sigW||200,sigH:+p.sigH||30};
  await SalesTemplate.findByIdAndUpdate(t._id,{placement});
  s.json({ok:1,placement})}));
+
+
 
 // Get current template info
 r.get('/sales-entry/template',auth(),W(async(q,s)=>{
@@ -223,7 +242,7 @@ r.get('/sales-entry/template',auth(),W(async(q,s)=>{
  if(!t)return s.json(null);
  s.json({id:t._id,file:'/uploads/'+t.file,mimeType:t.mimeType,counter:t.counter,prefix:t.prefix,year:t.year,placement:t.placement,hasData:!!t.fileData})}));
 
-// Generate invoice from template — uses saved placement coords, year-aware serial
+// Generate invoice from template â€” uses saved placement coords, year-aware serial
 r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>{
  const t=await SalesTemplate.findOne().select('+fileData');if(!t)throw new Error('No template uploaded yet');
  const thisYear=new Date().getFullYear();
@@ -250,41 +269,13 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
   }else{
    pdfBytes=await fsp.readFile(tplPath);
   }
-  const pdfDoc=await PDFDocument.load(pdfBytes);
-  const page=pdfDoc.getPages()[0];
-  const font=await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-  const vx=p.valueX??p.numX;
-  const labelX=p.labelX??(vx-120);
-  const colonX=p.colonX??(vx-8);
-  const rowH2=p.rowHeight||16;
-  const dateY=p.dateY??p.numY-rowH2;
-  // White-out the label+colon+value area for both rows to remove template's pre-printed text
-  const clearW=vx-labelX+160,clearH=rowH2+4;
-  page.drawRectangle({x:labelX-2,y:dateY-4,width:clearW,height:clearH*2+4,color:rgb(1,1,1),opacity:1});
-  // Row 1: Invoice No.
-  page.drawText('Invoice No.',{x:labelX,y:p.numY,size:10,font,color:rgb(0,0,0)});
-  page.drawText(':',{x:colonX,y:p.numY,size:10,font,color:rgb(0,0,0)});
-  page.drawText(invoiceNumber,{x:vx,y:p.numY,size:10,font,color:rgb(0,0,0)});
-  // Row 2: Invoice Date
-  page.drawText('Invoice Date',{x:labelX,y:dateY,size:10,font,color:rgb(0,0,0)});
-  page.drawText(':',{x:colonX,y:dateY,size:10,font,color:rgb(0,0,0)});
-  page.drawText(dateStr,{x:vx,y:dateY,size:10,font,color:rgb(0,0,0)});
-  // Draw name, date, (Authorised Signatory) inside the signatory box
-  const sigTextX=p.sigX&&p.sigX>52?p.sigX:52;
-  const sigLabelY=p.sigY&&p.sigY>100?p.sigY:443;
-  // White-out area for 3 lines above company details
-  page.drawRectangle({x:sigTextX-2,y:sigLabelY,width:240,height:36,color:rgb(1,1,1),opacity:1});
-  const signerName='Chidanand Mudkavi';
-  const now=new Date();
-  const tz='+05\'30\'';
-  const sigDate=now.getFullYear()+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+String(now.getDate()).padStart(2,'0')+' '+String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0')+':'+String(now.getSeconds()).padStart(2,'0')+tz;
-  page.drawText(signerName,{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
-  page.drawText('Date: '+sigDate,{x:sigTextX,y:sigLabelY+13,size:8,font,color:rgb(0,0,0)});
-  page.drawText('(Authorised Signatory)',{x:sigTextX,y:sigLabelY+2,size:9,font,color:rgb(0,0,0)});
-  const outBytes=await pdfDoc.save();
+  const pdfDoc=await PDFDocument.load(pdfBytes,{updateMetadata:false});
+  const font=await pdfDoc.embedFont(StandardFonts.Helvetica);
+  for(const page of pdfDoc.getPages())stampPage(page,font,p,invoiceNumber,dateStr);
+  const genBytes=await pdfDoc.save({useObjectStreams:false});
   outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
-  await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes).catch(()=>{});
-  const gi=await GeneratedInvoice.create({templateId:t._id,invoiceNumber,invoiceDate,file:outFilename,fileData:Buffer.from(outBytes),createdBy:q.user.id});
+  await fsp.writeFile(path.join(uploadsDir,outFilename),genBytes).catch(()=>{});
+  const gi=await GeneratedInvoice.create({templateId:t._id,invoiceNumber,invoiceDate,file:outFilename,fileData:Buffer.from(genBytes),createdBy:q.user.id});
   await log(q,'salesentry.generate',invoiceNumber);
   return s.json({id:gi._id,invoiceNumber,invoiceDate,file:'/uploads/'+outFilename,isPdf});
  }else{
@@ -324,7 +315,7 @@ r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.si
  if(!q.file)throw new Error('PDF required');
  const t=await SalesTemplate.findOne().select('+fileData');if(!t)throw new Error('No template uploaded yet');
  const srcBytes=q.file.buffer;
- const srcDoc=await PDFDocument.load(srcBytes);
+ const srcDoc=await PDFDocument.load(srcBytes,{updateMetadata:false});
  const pageCount=srcDoc.getPageCount();
  if(pageCount<1)throw new Error('Empty PDF');
  const thisYear=new Date().getFullYear();
@@ -350,36 +341,9 @@ r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.si
   const [copiedPage]=await outDoc.copyPages(srcDoc,[i]);
   outDoc.addPage(copiedPage);
   const page=outDoc.getPages()[0];
-  const font=await outDoc.embedFont(StandardFonts.HelveticaBold);
-  const vx=p.valueX??p.numX;
-  const labelX=p.labelX??(vx-120);
-  const colonX=p.colonX??(vx-8);
-  const rowH2=p.rowHeight||16;
-  const dateY=p.dateY??p.numY-rowH2;
-  // White-out the label+colon+value area for both rows
-  const clearW=vx-labelX+160,clearH=rowH2+4;
-  page.drawRectangle({x:labelX-2,y:dateY-4,width:clearW,height:clearH*2+4,color:rgb(1,1,1),opacity:1});
-  // Row 1: Invoice No.
-  page.drawText('Invoice No.',{x:labelX,y:p.numY,size:10,font,color:rgb(0,0,0)});
-  page.drawText(':',{x:colonX,y:p.numY,size:10,font,color:rgb(0,0,0)});
-  page.drawText(invoiceNumber,{x:vx,y:p.numY,size:10,font,color:rgb(0,0,0)});
-  // Row 2: Invoice Date
-  page.drawText('Invoice Date',{x:labelX,y:dateY,size:10,font,color:rgb(0,0,0)});
-  page.drawText(':',{x:colonX,y:dateY,size:10,font,color:rgb(0,0,0)});
-  page.drawText(dateStr,{x:vx,y:dateY,size:10,font,color:rgb(0,0,0)});
-  // Draw name, date, (Authorised Signatory) inside the signatory box
-  const sigTextX=p.sigX&&p.sigX>52?p.sigX:52;
-  const sigLabelY=p.sigY&&p.sigY>100?p.sigY:443;
-  // White-out area for 3 lines above company details
-  page.drawRectangle({x:sigTextX-2,y:sigLabelY,width:240,height:36,color:rgb(1,1,1),opacity:1});
-  const signerName='Chidanand Mudkavi';
-  const now=new Date();
-  const tz='+05\'30\'';
-  const sigDate=now.getFullYear()+'.'+String(now.getMonth()+1).padStart(2,'0')+'.'+String(now.getDate()).padStart(2,'0')+' '+String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0')+':'+String(now.getSeconds()).padStart(2,'0')+tz;
-  page.drawText(signerName,{x:sigTextX,y:sigLabelY+24,size:9,font,color:rgb(0,0,0)});
-  page.drawText('Date: '+sigDate,{x:sigTextX,y:sigLabelY+13,size:8,font,color:rgb(0,0,0)});
-  page.drawText('(Authorised Signatory)',{x:sigTextX,y:sigLabelY+2,size:9,font,color:rgb(0,0,0)});
-  const outBytes=await outDoc.save();
+  const font=await outDoc.embedFont(StandardFonts.Helvetica);
+  stampPage(page,font,p,invoiceNumber,dateStr);
+  const outBytes=await outDoc.save({useObjectStreams:false});
   const outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
   await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes).catch(()=>{});
   const gi=await GeneratedInvoice.create({templateId:t._id,invoiceNumber,invoiceDate,file:outFilename,fileData:Buffer.from(outBytes),createdBy:q.user.id});
