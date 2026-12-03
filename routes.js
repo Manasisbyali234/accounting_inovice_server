@@ -172,7 +172,7 @@ let sharp;try{sharp=require('sharp')}catch{}
 //   Invoice.Date label x=307.55  colon x=420.95  y=693.75
 // Colon glyph (~5pt wide at 10pt) right edge â‰ˆ 426pt â†’ value starts at 432pt.
 // These are the HARD defaults used when no placement is saved.
-const PDF_DEFAULTS={valueX:432,numY:705.75,dateY:693.75};
+const PDF_DEFAULTS={valueX:433,numY:705.75,dateY:693.75}; // dateY measured from template: Invoice.Date label baseline
 
 function stampPage(page,font,p,invoiceNumber,dateStr){
  // Use saved valueX; fall back to measured default. NEVER use colonX as the text X.
@@ -230,7 +230,7 @@ r.post('/sales-entry/template',auth('admin','accountant'),upTemplate.single('fil
 r.put('/sales-entry/template/placement',auth('admin','accountant'),W(async(q,s)=>{
  const t=await SalesTemplate.findOne();if(!t)throw new Error('No template');
  const p=q.body;
- const placement={labelX:+p.labelX||307,colonX:+p.colonX||420.95,valueX:+p.valueX||432,numX:+p.valueX||432,numY:+p.numY||705.75,dateX:+p.valueX||432,dateY:+p.dateY||693.75,rowHeight:+p.rowHeight||12,sigX:+p.sigX||52,sigY:+p.sigY||443,sigW:+p.sigW||200,sigH:+p.sigH||30};
+ const placement={labelX:+p.labelX||307,colonX:+p.colonX||420.95,valueX:+p.valueX||432,numX:+p.valueX||432,numY:+p.numY||705.75,dateX:+p.valueX||432,dateY:p.dateY!=null&&+p.dateY!==0?+p.dateY:693.75,rowHeight:+p.rowHeight||12,sigX:+p.sigX||52,sigY:+p.sigY||443,sigW:+p.sigW||200,sigH:+p.sigH||30};
  await SalesTemplate.findByIdAndUpdate(t._id,{placement});
  s.json({ok:1,placement})}));
 
@@ -263,11 +263,12 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
  let outFilename,outBytes;
  if(isPdf){
   let pdfBytes;
-  if(process.env.VERCEL){
-   if(!t.fileData)throw new Error('Template file not found; please re-upload the template');
+  if(t.fileData){
    pdfBytes=Buffer.isBuffer(t.fileData)?t.fileData:Buffer.from(t.fileData);
-  }else{
+  }else if(fs.existsSync(tplPath)){
    pdfBytes=await fsp.readFile(tplPath);
+  }else{
+   throw new Error('Template file not found; please re-upload the template');
   }
   const pdfDoc=await PDFDocument.load(pdfBytes,{updateMetadata:false});
   const font=await pdfDoc.embedFont(StandardFonts.Helvetica);
