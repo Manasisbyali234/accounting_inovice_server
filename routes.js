@@ -1,5 +1,5 @@
 const r=require('express').Router(),jwt=require('jsonwebtoken'),bcrypt=require('bcryptjs'),multer=require('multer'),path=require('path');
-const {User,Party,Account,Item,Entry,Invoice,Log,Setting,SalesTemplate,GeneratedInvoice,ReimbursementBill}=require('./models');const {post,acc,balances}=require('./engine');
+const {User,Party,Account,Item,Entry,Invoice,Log,Setting,SalesTemplate,GeneratedInvoice,ReimbursementBill,PaymentVoucher}=require('./models');const {post,acc,balances}=require('./engine');
 const uploadsDir=process.env.VERCEL?'/tmp':path.join(__dirname,'uploads');
 const up=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
  fileFilter:(q,f,cb)=>cb(null,/pdf|image/.test(f.mimetype))});
@@ -377,5 +377,41 @@ r.post('/reimbursement-bills/:id/sign',auth('admin','accountant'),W(async(q,s)=>
  const u=await User.findById(q.user.id);
  const bill=await ReimbursementBill.findByIdAndUpdate(q.params.id,{signedBy:u.name,signedAt:new Date(),status:'generated'},{new:true});
  await log(q,'reimbursement.sign',bill.billNumber);s.json(bill)}));
+
+// ---- payment vouchers
+const upUpi=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),fileFilter:(q,f,cb)=>cb(null,/image/.test(f.mimetype))});
+r.get('/payment-vouchers',auth(),W(async(q,s)=>{
+ const f={};
+ if(q.query.paymentType)f.paymentType=q.query.paymentType;
+ if(q.query.from||q.query.to){f.date={};if(q.query.from)f.date.$gte=new Date(q.query.from);if(q.query.to)f.date.$lte=new Date(q.query.to)}
+ s.json(await PaymentVoucher.find(f).sort('-date').limit(500));
+}));
+r.get('/payment-vouchers/:id',auth(),W(async(q,s)=>s.json(await PaymentVoucher.findById(q.params.id))));
+r.post('/payment-vouchers',auth('admin','accountant','staff'),upUpi.single('screenshot'),W(async(q,s)=>{
+ const yr=new Date().getFullYear();
+ const last=await PaymentVoucher.findOne({voucherNo:{$regex:`^PV/${yr}-`}}).sort('-voucherNo');
+ let seq=1;if(last){const m=last.voucherNo.match(/(\d+)$/);if(m)seq=+m[1]+1;}
+ const voucherNo=`PV/${yr}-${String(seq).padStart(4,'0')}`;
+ const b=q.body;
+ let upiData={};
+ try{upiData=JSON.parse(b.upi||'{}')}catch{}
+ if(q.file)upiData.screenshot='/uploads/'+q.file.filename;
+ const doc=await PaymentVoucher.create({voucherNo,date:b.date,paidTo:b.paidTo,debitAccount:b.debitAccount,towards:b.towards,
+  amount:+b.amount,amountInWords:b.amountInWords,paymentType:b.paymentType,notes:b.notes,
+  cash:JSON.parse(b.cash||'{}'),bank:JSON.parse(b.bank||'{}'),upi:upiData,other:JSON.parse(b.other||'{}'),createdBy:q.user.id});
+ await log(q,'paymentvoucher.create',voucherNo);
+ s.json(doc);
+}));
+r.put('/payment-vouchers/:id',auth('admin','accountant','staff'),upUpi.single('screenshot'),W(async(q,s)=>{
+ const b=q.body;
+ let upiData={};
+ try{upiData=JSON.parse(b.upi||'{}')}catch{}
+ if(q.file)upiData.screenshot='/uploads/'+q.file.filename;
+ const doc=await PaymentVoucher.findByIdAndUpdate(q.params.id,{date:b.date,paidTo:b.paidTo,debitAccount:b.debitAccount,towards:b.towards,
+  amount:+b.amount,amountInWords:b.amountInWords,paymentType:b.paymentType,notes:b.notes,
+  cash:JSON.parse(b.cash||'{}'),bank:JSON.parse(b.bank||'{}'),upi:upiData,other:JSON.parse(b.other||'{}')},{new:true});
+ s.json(doc);
+}));
+r.delete('/payment-vouchers/:id',auth('admin'),W(async(q,s)=>{await PaymentVoucher.findByIdAndDelete(q.params.id);s.json({ok:1})}));
 
 module.exports=r;

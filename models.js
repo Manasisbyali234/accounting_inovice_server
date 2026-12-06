@@ -18,6 +18,14 @@ const SalesTemplate=m.model('SalesTemplate',new S({file:String,fileData:Buffer,m
  createdAt:{type:Date,default:Date.now}}));
 const GeneratedInvoice=m.model('GeneratedInvoice',new S({templateId:{type:O,ref:'SalesTemplate'},invoiceNumber:String,invoiceDate:Date,file:String,fileData:Buffer,createdBy:O,createdAt:{type:Date,default:Date.now}}));
 const Log=m.model('Log',new S({user:O,action:String,detail:String},{timestamps:true}));
+const PaymentVoucher=m.model('PaymentVoucher',new S({
+ voucherNo:String,date:Date,paidTo:String,debitAccount:String,towards:String,amount:{type:Number,default:0},
+ amountInWords:String,paymentType:{type:String,enum:['cash','bank','upi','other'],default:'cash'},notes:String,
+ cash:{cashAmount:Number,cashDate:Date,receivedBy:String,paidBy:String,cashRef:String},
+ bank:{bankName:String,accountHolder:String,accountNo:String,ifsc:String,utrRef:String,transferDate:Date,amountPaid:Number,remarks:String},
+ upi:{upiId:String,upiTxnId:String,upiApp:String,txnDate:Date,txnMonth:String,txnAmount:Number,payerName:String,upiRef:String,screenshot:String},
+ other:{methodName:String,refNo:String,txnDate:Date,amount:Number,description:String},
+ createdBy:O},{timestamps:true}));
 const ReimbursementBill=m.model('ReimbursementBill',new S({
  billNumber:String,billDate:Date,referenceNumber:String,billingPeriod:String,description:String,department:String,
  companyName:String,vendorName:String,vendorAddress:String,gstin:String,contactNumber:String,
@@ -26,4 +34,4 @@ const ReimbursementBill=m.model('ReimbursementBill',new S({
  items:[{category:String,particulars:String,qty:{type:Number,default:1},rate:{type:Number,default:0},amount:{type:Number,default:0},gstPct:{type:Number,default:0},cgst:{type:Number,default:0},sgst:{type:Number,default:0},igst:{type:Number,default:0},total:{type:Number,default:0},remarks:String}],
  subtotal:{type:Number,default:0},totalCgst:{type:Number,default:0},totalSgst:{type:Number,default:0},totalIgst:{type:Number,default:0},otherCharges:{type:Number,default:0},grandTotal:{type:Number,default:0},
  createdBy:O},{timestamps:true}));
-module.exports={User,Party,Account,Item,Entry,Invoice,Log,Setting,SalesTemplate,GeneratedInvoice,ReimbursementBill};
+module.exports={User,Party,Account,Item,Entry,Invoice,Log,Setting,SalesTemplate,GeneratedInvoice,ReimbursementBill,PaymentVoucher};
