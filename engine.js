@@ -1,7 +1,7 @@
 // Central accounting engine: every transaction goes through post() -> balanced double entry.
 const {Entry,Account}=require('./models');
 const cache={};
-exports.acc=async n=>cache[n]||(cache[n]=(await Account.findOne({name:n}))._id);
+exports.acc=async n=>cache[n]||(cache[n]=(await Account.findOneAndUpdate({name:n},{$setOnInsert:{name:n,type:n.includes('Payable')?'liability':'asset',group:'tax'}},{upsert:true,new:true}))._id);
 exports.post=async({date,voucherType,ref,narration,lines,file,user})=>{
  lines=lines.filter(l=>(l.debit||0)||(l.credit||0));
  const d=lines.reduce((s,l)=>s+(l.debit||0),0),c=lines.reduce((s,l)=>s+(l.credit||0),0);

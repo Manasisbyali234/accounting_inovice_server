@@ -1,5 +1,5 @@
 const r=require('express').Router(),jwt=require('jsonwebtoken'),bcrypt=require('bcryptjs'),multer=require('multer'),path=require('path');
-const {User,Party,Account,Item,Entry,Invoice,Log,Setting,SalesTemplate,GeneratedInvoice,ReimbursementBill,PaymentVoucher}=require('./models');const {post,acc,balances}=require('./engine');
+const {User,Party,Account,Item,Entry,Invoice,Log,Setting,SalesTemplate,GeneratedInvoice,ReimbursementBill,PaymentVoucher,GstReceived,GstPayable,TdsCollection,TdsDeduction,CompanyTaxConfig,Contact,SalesInvoice,SalesPO}=require('./models');const {post,acc,balances}=require('./engine');
 const uploadsDir=process.env.VERCEL?'/tmp':path.join(__dirname,'uploads');
 const up=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
  fileFilter:(q,f,cb)=>cb(null,/pdf|image/.test(f.mimetype))});
@@ -22,12 +22,35 @@ r.patch('/users/:id',auth('admin'),W(async(q,s)=>{const b={...q.body};if(b.passw
 r.get('/logs',auth('admin'),W(async(q,s)=>s.json(await Log.find().sort('-createdAt').limit(100).populate('user','name'))));
 
 // ---- masters
-for(const [p,M] of [['parties',Party],['items',Item],['accounts',Account]]){
+const upDocs=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,'doc-'+Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
+ fileFilter:(q,f,cb)=>cb(null,/pdf|jpeg|jpg|png|image/.test(f.mimetype))});
+const docFields=['gstCert','panCard','aadhaarDoc','regCert','shopLicense','cancelledCheque','others'];
+const parsePartyBody=b=>{const d={...b};['address','bank','docs'].forEach(k=>{if(typeof d[k]==='string')try{d[k]=JSON.parse(d[k])}catch{delete d[k]}});return d;};
+
+for(const [p,M] of [['items',Item],['accounts',Account]]){
  r.get('/'+p,auth(),W(async(q,s)=>s.json(await M.find(q.query.type?{type:q.query.type}:q.query.group?{group:q.query.group}:{}).sort('name'))));
  r.put('/'+p+'/:id',auth('admin','accountant'),W(async(q,s)=>s.json(await M.findByIdAndUpdate(q.params.id,q.body,{new:true}))));
 }
+r.get('/parties',auth(),W(async(q,s)=>{
+ const f={};
+ if(q.query.type)f.type=q.query.type;
+ if(q.query.search){const re=new RegExp(q.query.search,'i');f.$or=[{name:re},{mobile:re},{gstin:re},{pan:re},{'address.city':re}];}
+ s.json(await Party.find(f).sort('name'));
+}));
+r.put('/parties/:id',auth('admin','accountant'),upDocs.fields(docFields.map(n=>({name:n,maxCount:1}))),W(async(q,s)=>{
+ const b=parsePartyBody(q.body);
+ if(q.files){const docs=b.docs||{};docFields.forEach(k=>{if(q.files[k]&&q.files[k][0])docs[k]='/uploads/'+q.files[k][0].filename;});b.docs=docs;}
+ s.json(await Party.findByIdAndUpdate(q.params.id,b,{new:true}));
+}));
 r.post('/items',auth('admin','accountant'),W(async(q,s)=>s.json(await Item.create(q.body))));
-r.post('/parties',auth('admin','accountant'),W(async(q,s)=>{const p=await Party.create(q.body);const ob=+q.body.openingBalance||0;
+r.put('/items/:id',auth('admin','accountant'),W(async(q,s)=>s.json(await Item.findByIdAndUpdate(q.params.id,q.body,{new:true}))));
+r.post('/parties',auth('admin','accountant'),upDocs.fields(docFields.map(n=>({name:n,maxCount:1}))),W(async(q,s)=>{
+ const b=parsePartyBody(q.body);
+ // duplicate GSTIN / PAN check
+ if(b.gstin){const ex=await Party.findOne({gstin:b.gstin});if(ex)return s.status(409).json({error:'GSTIN already exists for '+ex.name});}
+ if(b.pan){const ex=await Party.findOne({pan:b.pan});if(ex)return s.status(409).json({error:'PAN already exists for '+ex.name});}
+ if(q.files){const docs=b.docs||{};docFields.forEach(k=>{if(q.files[k]&&q.files[k][0])docs[k]='/uploads/'+q.files[k][0].filename;});b.docs=docs;}
+ const p=await Party.create(b);const ob=+b.openingBalance||0;
  if(ob){const isC=p.type==='customer',a=await acc(isC?'Receivables':'Payables'),e=await acc('Opening Balance Equity');
   await post({voucherType:'opening',narration:'Opening balance '+p.name,user:q.user.id,
    lines:isC?[{account:a,party:p._id,debit:ob},{account:e,credit:ob}]:[{account:e,debit:ob},{account:a,party:p._id,credit:ob}]})}
@@ -37,6 +60,23 @@ r.post('/accounts',auth('admin','accountant'),W(async(q,s)=>{const b=q.body,type
  const a=await Account.create({name:b.name,type,group:b.group,bankName:b.bankName,accountNo:b.accountNo,ifsc:b.ifsc});const ob=+b.openingBalance||0;
  if(ob&&type==='asset')await post({voucherType:'opening',narration:'Opening '+a.name,user:q.user.id,lines:[{account:a._id,debit:ob},{account:await acc('Opening Balance Equity'),credit:ob}]});
  s.json(a)}));
+
+// ---- contacts
+const upContact=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,'con-'+Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),fileFilter:(q,f,cb)=>cb(null,/pdf|jpeg|jpg|png|image/.test(f.mimetype))});
+const contactDocFields=['gstCert','panCard','aadhaarDoc','regCert','others'];
+const parseContactBody=b=>{const d={...b};['address','bank','docs'].forEach(k=>{if(typeof d[k]==='string')try{d[k]=JSON.parse(d[k])}catch{delete d[k]}});return d;};
+r.get('/contacts',auth(),W(async(q,s)=>s.json(await Contact.find().sort('companyName'))));
+r.post('/contacts',auth('admin','accountant'),upContact.fields(contactDocFields.map(n=>({name:n,maxCount:1}))),W(async(q,s)=>{
+ const b=parseContactBody(q.body);
+ if(q.files){const docs=b.docs||{};contactDocFields.forEach(k=>{if(q.files[k]&&q.files[k][0])docs[k]='/uploads/'+q.files[k][0].filename;});b.docs=docs;}
+ s.json(await Contact.create(b));
+}));
+r.put('/contacts/:id',auth('admin','accountant'),upContact.fields(contactDocFields.map(n=>({name:n,maxCount:1}))),W(async(q,s)=>{
+ const b=parseContactBody(q.body);
+ if(q.files){const docs=b.docs||{};contactDocFields.forEach(k=>{if(q.files[k]&&q.files[k][0])docs[k]='/uploads/'+q.files[k][0].filename;});b.docs=docs;}
+ s.json(await Contact.findByIdAndUpdate(q.params.id,b,{new:true}));
+}));
+r.delete('/contacts/:id',auth('admin'),W(async(q,s)=>{await Contact.findByIdAndDelete(q.params.id);s.json({ok:1})}));
 
 // ---- sales & purchase invoices
 r.post('/invoices',auth('admin','accountant','staff'),up.single('file'),W(async(q,s)=>{
@@ -54,12 +94,41 @@ const status=i=>i.paid<=0?'outstanding':i.paid>=i.total?'paid':'partial';
 // payment: receipt (sales) / payment (purchase). deduction = TDS/other adjustments (sales only)
 r.post('/invoices/:id/payment',auth('admin','accountant'),W(async(q,s)=>{
  const i=await Invoice.findById(q.params.id),amt=+q.body.amount,ded=+q.body.deduction||0,sales=i.kind==='sales';
- if(amt<=0||i.paid+amt+ded>i.total+0.001)throw new Error('Invalid amount');
+ const tdsId=q.body.tdsId,tdsDeductAmt=+q.body.tdsDeductAmt||0;
+ const totalSettled=sales?amt+ded:amt+tdsDeductAmt;
+ if(amt<=0||i.paid+totalSettled>i.total+0.01)throw new Error('Invalid amount');
  const rec=await acc(sales?'Receivables':'Payables'),bank=q.body.account;
- await post({date:q.body.date,voucherType:sales?'receipt':'payment',ref:i.number,user:q.user.id,
-  lines:sales?[{account:bank,debit:amt},{account:await acc('TDS & Deductions'),debit:ded},{account:rec,party:i.party,credit:amt+ded}]
-   :[{account:rec,party:i.party,debit:amt},{account:bank,credit:amt}]});
- i.paid+=amt+ded;i.status=status(i);await i.save();await log(q,'payment',i.number+' '+amt);s.json(i)}));
+ let lines;
+ if(sales){
+  lines=[{account:bank,debit:amt},{account:await acc('TDS & Deductions'),debit:ded},{account:rec,party:i.party,credit:amt+ded}];
+ }else if(tdsId&&tdsDeductAmt>0){
+  // Try TdsCollection first, then TdsDeduction
+  let tdsRec=await TdsCollection.findById(tdsId).lean();
+  const isColl=!!tdsRec;
+  if(!tdsRec)tdsRec=await TdsDeduction.findById(tdsId).lean();
+  if(!tdsRec)throw new Error('TDS record not found');
+  const alreadyDone=isColl?tdsRec.tdsStatus==='collected':tdsRec.tdsStatus==='deducted';
+  if(alreadyDone)throw new Error('TDS already fully deducted for this invoice');
+  const remainingTds=+(tdsRec.tdsAmount-(tdsRec.deductedAmount||0)).toFixed(2);
+  if(tdsDeductAmt>remainingTds+0.01)throw new Error('TDS deduction exceeds remaining TDS amount');
+  const tdsPayable=await acc('TDS Payable');
+  lines=[{account:rec,party:i.party,debit:amt+tdsDeductAmt},{account:bank,credit:amt},{account:tdsPayable,credit:tdsDeductAmt}];
+  const newDeducted=+(( tdsRec.deductedAmount||0)+tdsDeductAmt).toFixed(2);
+  const fullyDone=newDeducted>=tdsRec.tdsAmount-0.01;
+  const upd={deductedAmount:newDeducted,purchaseInvoiceRef:i._id,paymentRef:i.number};
+  if(isColl){
+   upd.tdsStatus=fullyDone?'collected':'partially_deducted';
+   await TdsCollection.findByIdAndUpdate(tdsId,upd);
+  }else{
+   upd.tdsStatus=fullyDone?'deducted':'partially_deducted';
+   await TdsDeduction.findByIdAndUpdate(tdsId,upd);
+  }
+ }else{
+  lines=[{account:rec,party:i.party,debit:amt},{account:bank,credit:amt}];
+ }
+ await post({date:q.body.date,voucherType:'payment',ref:i.number,user:q.user.id,lines});
+ i.paid=+((i.paid||0)+totalSettled).toFixed(2);i.status=status(i);await i.save();
+ await log(q,'payment',i.number+' '+amt);s.json(i)}));
 r.post('/invoices/:id/refund',auth('admin','accountant'),W(async(q,s)=>{
  const i=await Invoice.findById(q.params.id),amt=+q.body.amount;if(amt<=0||amt>i.paid)throw new Error('Invalid refund');
  await post({date:q.body.date,voucherType:'refund',ref:i.number,user:q.user.id,
@@ -128,7 +197,48 @@ r.post('/entries/:id/reverse',auth('admin','accountant'),W(async(q,s)=>{const e=
  if(await Entry.exists({voucherType:'reversal',ref:e.voucherNo}))throw new Error('Already reversed');
  s.json(await post({voucherType:'reversal',ref:e.voucherNo,narration:'Reversal of '+e.voucherNo,user:q.user.id,lines:e.lines.map(l=>({account:l.account,party:l.party,debit:l.credit,credit:l.debit}))}))}));
 r.get('/vouchers',auth(),W(async(q,s)=>s.json(await Entry.find(q.query.type?{voucherType:q.query.type}:{}).populate('lines.account','name').populate('lines.party','name').sort('-date').limit(200))));
+// TDS lookup — searches TdsCollection (filled at /tax/tds-collection) AND TdsDeduction
+r.get('/invoices/:id/tds-lookup',auth(),W(async(q,s)=>{
+ const inv=await Invoice.findById(q.params.id).populate('party');
+ if(!inv||inv.kind!=='purchase')return s.json(null);
+ const party=inv.party;
+ const esc=str=>str.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+ const nameRe=party?.name?new RegExp('^'+esc(party.name.trim())+'$','i'):null;
+ const orConds=[];
+ if(party?.pan)orConds.push({invoiceNumber:inv.number,pan:party.pan});
+ if(nameRe)orConds.push({invoiceNumber:inv.number,supplierName:nameRe});
+ if(nameRe)orConds.push({invoiceNumber:inv.number,customerName:nameRe});
+ orConds.push({purchaseInvoiceRef:inv._id});
+ // Search TdsCollection first (user fills this at /tax/tds-collection)
+ let rec=null,source='collection';
+ const collMatches=await TdsCollection.find({$or:orConds}).sort('createdAt').lean();
+ const collPending=collMatches.filter(t=>t.tdsStatus!=='collected');
+ if(collPending.length>1)return s.json({_warning:'multiple',records:collPending});
+ if(collPending.length===1)rec=collPending[0];
+ else if(collMatches.length)rec=collMatches[0];
+ // Fallback: TdsDeduction
+ if(!rec){
+  source='deduction';
+  const dedMatches=await TdsDeduction.find({$or:orConds}).sort('createdAt').lean();
+  const dedPending=dedMatches.filter(t=>t.tdsStatus!=='deducted');
+  if(dedPending.length>1)return s.json({_warning:'multiple',records:dedPending});
+  rec=dedPending[0]||dedMatches[0]||null;
+ }
+ if(!rec)return s.json(null);
+ s.json({
+  _id:rec._id,_source:source,
+  invoiceNumber:rec.invoiceNumber,invoiceDate:rec.invoiceDate,
+  supplierName:rec.supplierName||rec.customerName,
+  pan:rec.pan,tdsSection:rec.tdsSection,tdsRate:rec.tdsRate,
+  taxableAmount:rec.taxableAmount,tdsAmount:rec.tdsAmount,
+  netPayable:rec.netPayable||rec.netReceivable,
+  tdsStatus:rec.tdsStatus,deductedAmount:rec.deductedAmount||0,
+  purchaseInvoiceRef:rec.purchaseInvoiceRef,
+ });
+}));
+
 r.get('/invoices/:id',auth(),W(async(q,s)=>s.json(await Invoice.findById(q.params.id).populate('party'))));
+
 // ---- digital signature (stored per user; applied to an invoice only by admin/accountant)
 r.put('/signature',auth(),W(async(q,s)=>{let d=q.body.data;
  if(d&&!/^data:image\/(png|jpeg);base64,/.test(d))throw new Error('PNG/JPG only');
@@ -145,6 +255,125 @@ r.get('/reports/cashflow',auth(),W(async(q,s)=>{const ids=(await Account.find({g
  if(q.query.from||q.query.to){f.date={};if(q.query.from)f.date.$gte=new Date(q.query.from);if(q.query.to)f.date.$lte=new Date(q.query.to)}
  const g={};for(const e of await Entry.find(f).lean())if(!['transfer','opening'].includes(e.voucherType))for(const l of e.lines)if(ids.includes(String(l.account)))g[e.voucherType]=(g[e.voucherType]||0)+l.debit-l.credit;
  const rows=Object.entries(g).map(([activity,amount])=>({activity,amount}));s.json({rows,netCashFlow:rows.reduce((t,x)=>t+x.amount,0)})}));
+
+// ---- new reports: customer/vendor balance & ledger, stock balance & ledger
+r.get('/reports/customer-balance',auth(),W(async(q,s)=>{
+ const recAcc=await acc('Receivables');
+ const f={type:'customer'};if(q.query.party)f._id=q.query.party;
+ const parties=await Party.find(f).lean();
+ const df={};if(q.query.from||q.query.to){df.date={};if(q.query.from)df.date.$gte=new Date(q.query.from);if(q.query.to)df.date.$lte=new Date(q.query.to)}
+ const entries=await Entry.find(df).lean();
+ const rows=parties.map(p=>{
+  let sales=0,receipts=0,ob=+(p.openingBalance||0);
+  for(const e of entries)for(const l of e.lines){
+   if(String(l.account)!==String(recAcc)||String(l.party)!==String(p._id))continue;
+   if(e.voucherType==='sales')sales+=l.debit;
+   else if(['receipt','payment'].includes(e.voucherType))receipts+=l.credit;
+  }
+  const outstanding=ob+sales-receipts;
+  return{name:p.name,code:p.registrationNumber||'—',openingBalance:ob,totalSales:sales,totalReceipts:receipts,outstanding,type:outstanding>=0?'Dr':'Cr',closingBalance:outstanding};
+ });
+ s.json(rows);
+}));
+
+r.get('/reports/customer-ledger',auth(),W(async(q,s)=>{
+ if(!q.query.party)return s.json([]);
+ const recAcc=await acc('Receivables');
+ const f={'lines.party':q.query.party,'lines.account':recAcc};
+ if(q.query.from||q.query.to){f.date={};if(q.query.from)f.date.$gte=new Date(q.query.from);if(q.query.to)f.date.$lte=new Date(q.query.to)}
+ const entries=await Entry.find(f).sort('date').lean();
+ let run=0;const rows=[];
+ for(const e of entries)for(const l of e.lines){
+  if(String(l.account)!==String(recAcc)||String(l.party)!==String(q.query.party))continue;
+  run+=l.debit-l.credit;
+  rows.push({date:e.date?.toISOString().slice(0,10),voucher:e.voucherNo,invoiceNo:e.ref||'',particulars:e.narration||e.voucherType,debit:l.debit,credit:l.credit,balance:run,remarks:e.ref||''});
+ }
+ s.json(rows);
+}));
+
+r.get('/reports/vendor-balance',auth(),W(async(q,s)=>{
+ const payAcc=await acc('Payables');
+ const f={type:'supplier'};if(q.query.party)f._id=q.query.party;
+ const parties=await Party.find(f).lean();
+ const df={};if(q.query.from||q.query.to){df.date={};if(q.query.from)df.date.$gte=new Date(q.query.from);if(q.query.to)df.date.$lte=new Date(q.query.to)}
+ const entries=await Entry.find(df).lean();
+ const rows=parties.map(p=>{
+  let purchases=0,payments=0,ob=+(p.openingBalance||0);
+  for(const e of entries)for(const l of e.lines){
+   if(String(l.account)!==String(payAcc)||String(l.party)!==String(p._id))continue;
+   if(e.voucherType==='purchase')purchases+=l.credit;
+   else if(['payment','receipt'].includes(e.voucherType))payments+=l.debit;
+  }
+  const outstanding=ob+purchases-payments;
+  return{name:p.name,code:p.registrationNumber||'—',openingBalance:ob,totalPurchases:purchases,totalPayments:payments,outstanding,type:outstanding>=0?'Cr':'Dr',closingBalance:outstanding};
+ });
+ s.json(rows);
+}));
+
+r.get('/reports/vendor-ledger',auth(),W(async(q,s)=>{
+ if(!q.query.party)return s.json([]);
+ const payAcc=await acc('Payables');
+ const f={'lines.party':q.query.party,'lines.account':payAcc};
+ if(q.query.from||q.query.to){f.date={};if(q.query.from)f.date.$gte=new Date(q.query.from);if(q.query.to)f.date.$lte=new Date(q.query.to)}
+ const entries=await Entry.find(f).sort('date').lean();
+ let run=0;const rows=[];
+ for(const e of entries)for(const l of e.lines){
+  if(String(l.account)!==String(payAcc)||String(l.party)!==String(q.query.party))continue;
+  run+=l.credit-l.debit;
+  rows.push({date:e.date?.toISOString().slice(0,10),voucher:e.voucherNo,billNo:e.ref||'',particulars:e.narration||e.voucherType,debit:l.debit,credit:l.credit,balance:run,remarks:e.ref||''});
+ }
+ s.json(rows);
+}));
+
+r.get('/reports/stock-balance',auth(),W(async(q,s)=>{
+ const f={};if(q.query.item)f._id=q.query.item;
+ const items=await Item.find(f).lean();
+ // derive stock from SalesInvoice and Invoice (purchase) items
+ const salesInvs=await SalesInvoice.find().lean();
+ const purchInvs=await Invoice.find({kind:'purchase'}).lean();
+ const rows=items.map(it=>{
+  let stockIn=0,stockOut=0;
+  for(const inv of purchInvs)if(inv.qty&&(inv.description||'').toLowerCase().includes(it.name.toLowerCase()))stockIn+=+(inv.qty||0);
+  for(const inv of salesInvs)for(const row of(inv.items||[]))if((row.item||'').toLowerCase().includes(it.name.toLowerCase()))stockOut+=+(row.qty||0);
+  const available=stockIn-stockOut;
+  return{code:it.hsnSac||'—',name:it.name,category:it.kind,unit:it.unit||'—',openingStock:0,stockIn,stockOut,available,purchaseRate:+(it.rate||0),stockValue:+(it.rate||0)*available};
+ });
+ s.json(rows);
+}));
+
+r.get('/reports/stock-ledger',auth(),W(async(q,s)=>{
+ const f={};if(q.query.item)f._id=q.query.item;
+ const items=await Item.find(f).lean();
+ const df={};if(q.query.from||q.query.to){df.billDate={};if(q.query.from)df.billDate.$gte=q.query.from;if(q.query.to)df.billDate.$lte=q.query.to}
+ const salesInvs=await SalesInvoice.find().lean();
+ const purchInvs=await Invoice.find({kind:'purchase'}).lean();
+ const rows=[];
+ for(const it of items){
+  let running=0;
+  const moves=[];
+  for(const inv of purchInvs){
+   if(!(inv.description||'').toLowerCase().includes(it.name.toLowerCase()))continue;
+   const qty=+(inv.qty||0);if(!qty)continue;
+   const d=inv.date?new Date(inv.date).toISOString().slice(0,10):'';
+   if(q.query.from&&d<q.query.from)continue;
+   if(q.query.to&&d>q.query.to)continue;
+   moves.push({date:d,code:it.hsnSac||'—',name:it.name,voucher:inv.number||'',txnType:'Purchase',openQty:running,stockIn:qty,stockOut:0,closingQty:running+qty,rate:+(inv.rate||0),amount:+(inv.total||0)});
+   running+=qty;
+  }
+  for(const inv of salesInvs)for(const row of(inv.items||[])){
+   if(!(row.item||'').toLowerCase().includes(it.name.toLowerCase()))continue;
+   const qty=+(row.qty||0);if(!qty)continue;
+   const d=inv.billDate||'';
+   if(q.query.from&&d<q.query.from)continue;
+   if(q.query.to&&d>q.query.to)continue;
+   moves.push({date:d,code:it.hsnSac||'—',name:it.name,voucher:(inv.prefix||'')+inv.invoiceNo,txnType:'Sale',openQty:running,stockIn:0,stockOut:qty,closingQty:running-qty,rate:+(row.rate||0),amount:+(row.sTot||0)});
+   running-=qty;
+  }
+  moves.sort((a,b)=>a.date.localeCompare(b.date));
+  rows.push(...moves);
+ }
+ s.json(rows);
+}));
 // ---- extra dashboard charts
 r.get('/dashboard/charts',auth(),W(async(q,s)=>{const A={};(await Account.find().lean()).forEach(a=>A[a._id]=a);
  const yr=+q.query.year||new Date().getFullYear(),months=Array.from({length:12},(_,i)=>({m:i+1,income:0,expenses:0,profit:0,balance:0})),exp={};let run=0;
@@ -398,7 +627,8 @@ r.post('/payment-vouchers',auth('admin','accountant','staff'),upUpi.single('scre
  if(q.file)upiData.screenshot='/uploads/'+q.file.filename;
  const doc=await PaymentVoucher.create({voucherNo,date:b.date,paidTo:b.paidTo,debitAccount:b.debitAccount,towards:b.towards,
   amount:+b.amount,amountInWords:b.amountInWords,paymentType:b.paymentType,notes:b.notes,
-  cash:JSON.parse(b.cash||'{}'),bank:JSON.parse(b.bank||'{}'),upi:upiData,other:JSON.parse(b.other||'{}'),createdBy:q.user.id});
+  cash:JSON.parse(b.cash||'{}'),bank:JSON.parse(b.bank||'{}'),upi:upiData,other:JSON.parse(b.other||'{}'),
+  receiverPhone:b.receiverPhone||'',receiverSignature:b.receiverSignature||'',createdBy:q.user.id});
  await log(q,'paymentvoucher.create',voucherNo);
  s.json(doc);
 }));
@@ -409,9 +639,93 @@ r.put('/payment-vouchers/:id',auth('admin','accountant','staff'),upUpi.single('s
  if(q.file)upiData.screenshot='/uploads/'+q.file.filename;
  const doc=await PaymentVoucher.findByIdAndUpdate(q.params.id,{date:b.date,paidTo:b.paidTo,debitAccount:b.debitAccount,towards:b.towards,
   amount:+b.amount,amountInWords:b.amountInWords,paymentType:b.paymentType,notes:b.notes,
-  cash:JSON.parse(b.cash||'{}'),bank:JSON.parse(b.bank||'{}'),upi:upiData,other:JSON.parse(b.other||'{}')},{new:true});
+  cash:JSON.parse(b.cash||'{}'),bank:JSON.parse(b.bank||'{}'),upi:upiData,other:JSON.parse(b.other||'{}'),
+  receiverPhone:b.receiverPhone||'',receiverSignature:b.receiverSignature||''},{new:true});
  s.json(doc);
 }));
 r.delete('/payment-vouchers/:id',auth('admin'),W(async(q,s)=>{await PaymentVoucher.findByIdAndDelete(q.params.id);s.json({ok:1})}));
+
+// ---- Company Tax Config
+r.get('/tax/company-configs',auth(),W(async(q,s)=>s.json(await CompanyTaxConfig.find().sort('companyName'))));
+r.get('/tax/company-configs/:id',auth(),W(async(q,s)=>s.json(await CompanyTaxConfig.findById(q.params.id))));
+r.post('/tax/company-configs',auth('admin','accountant'),W(async(q,s)=>{
+ const b=q.body;let tdsEntries=[];
+ try{tdsEntries=JSON.parse(b.tdsEntries||'[]')}catch{}
+ s.json(await CompanyTaxConfig.create({...b,tdsEntries}));
+}));
+r.put('/tax/company-configs/:id',auth('admin','accountant'),W(async(q,s)=>{
+ const b=q.body;let tdsEntries=[];
+ try{tdsEntries=JSON.parse(b.tdsEntries||'[]')}catch{tdsEntries=b.tdsEntries||[]}
+ s.json(await CompanyTaxConfig.findByIdAndUpdate(q.params.id,{...b,tdsEntries},{new:true}));
+}));
+r.delete('/tax/company-configs/:id',auth('admin'),W(async(q,s)=>{await CompanyTaxConfig.findByIdAndDelete(q.params.id);s.json({ok:1})}));
+
+// ---- Tax Management: GST Received / Payable, TDS Collection / Deduction
+const upTax=multer({storage:multer.diskStorage({destination:uploadsDir,filename:(q,f,cb)=>cb(null,'tax-'+Date.now()+'-'+f.originalname.replace(/\s+/g,'_'))}),
+ fileFilter:(q,f,cb)=>cb(null,/pdf|image|spreadsheet|excel|officedocument/.test(f.mimetype)||/xlsx|xls/.test(f.originalname))});
+
+function taxRoutes(prefix,Model,dupFields){
+ r.get('/tax/'+prefix,auth(),W(async(q,s)=>{
+  const f={};
+  if(q.query.paymentStatus)f.paymentStatus=q.query.paymentStatus;
+  if(q.query.tdsStatus)f.tdsStatus=q.query.tdsStatus;
+  if(q.query.from||q.query.to){f.invoiceDate={};if(q.query.from)f.invoiceDate.$gte=new Date(q.query.from);if(q.query.to)f.invoiceDate.$lte=new Date(q.query.to)}
+  if(q.query.search){const re=new RegExp(q.query.search,'i');f.$or=[{invoiceNumber:re},{customerName:re},{supplierName:re},{gstin:re},{supplierGstin:re},{pan:re}]}
+  s.json(await Model.find(f).sort('-invoiceDate').limit(500));
+ }));
+ r.get('/tax/'+prefix+'/summary',auth(),W(async(q,s)=>{
+  const all=await Model.find().lean();
+  const sum=(arr,k)=>arr.reduce((t,x)=>t+(x[k]||0),0);
+  const pending=all.filter(x=>x.paymentStatus==='pending'||x.tdsStatus==='pending');
+  const done=all.filter(x=>x.paymentStatus!=='pending'&&x.tdsStatus!=='pending');
+  s.json({total:all.length,totalGst:sum(all,'totalGst'),totalTds:sum(all,'tdsAmount'),
+   pendingGst:sum(pending,'totalGst'),pendingTds:sum(pending,'tdsAmount'),
+   receivedGst:sum(done,'totalGst'),collectedTds:sum(done,'tdsAmount'),
+   totalTaxable:sum(all,'taxableAmount'),totalInvoice:sum(all,'invoiceTotal')});
+ }));
+ r.post('/tax/'+prefix,auth('admin','accountant','staff'),upTax.single('file'),W(async(q,s)=>{
+  const b=q.body;
+  // duplicate check
+  const dup={};
+  dupFields.forEach(f=>{if(b[f])dup[f]=b[f]});
+  if(Object.keys(dup).length&&await Model.exists(dup))return s.status(409).json({error:'Duplicate invoice (same number/GSTIN/PAN/date)'});
+  const doc=await Model.create({...b,file:q.file?'/uploads/'+q.file.filename:undefined,createdBy:q.user.id});
+  s.json(doc);
+ }));
+ r.put('/tax/'+prefix+'/:id',auth('admin','accountant','staff'),upTax.single('file'),W(async(q,s)=>{
+  const upd={...q.body};if(q.file)upd.file='/uploads/'+q.file.filename;
+  s.json(await Model.findByIdAndUpdate(q.params.id,upd,{new:true}));
+ }));
+ r.delete('/tax/'+prefix+'/:id',auth('admin'),W(async(q,s)=>{
+  await Model.findByIdAndDelete(q.params.id);s.json({ok:1});
+ }));
+}
+
+taxRoutes('gst-received',GstReceived,['invoiceNumber','gstin']);
+taxRoutes('gst-payable',GstPayable,['invoiceNumber','supplierGstin']);
+taxRoutes('tds-collection',TdsCollection,['invoiceNumber','pan']);
+taxRoutes('tds-deduction',TdsDeduction,['invoiceNumber','pan']);
+
+// ---- sales PO
+r.get('/sales-po',auth(),W(async(q,s)=>s.json(await SalesPO.find().sort('-createdAt').limit(200))));
+r.post('/sales-po',auth('admin','accountant','staff'),W(async(q,s)=>{
+ const b=q.body;let items=b.items;try{if(typeof items==='string')items=JSON.parse(items)}catch{items=[];}
+ const doc=await SalesPO.create({...b,items,grandTotal:+b.grandTotal||0,createdBy:q.user.id});
+ s.json(doc);
+}));
+r.put('/sales-po/:id',auth('admin','accountant','staff'),W(async(q,s)=>{
+ const b=q.body;let items=b.items;try{if(typeof items==='string')items=JSON.parse(items)}catch{items=b.items||[];}
+ s.json(await SalesPO.findByIdAndUpdate(q.params.id,{...b,items,grandTotal:+b.grandTotal||0},{new:true}));
+}));
+r.delete('/sales-po/:id',auth('admin'),W(async(q,s)=>{await SalesPO.findByIdAndDelete(q.params.id);s.json({ok:1})}));
+
+r.post('/sales-invoices',auth('admin','accountant','staff'),W(async(q,s)=>{
+ const b=q.body;
+ let items=b.items;try{if(typeof items==='string')items=JSON.parse(items)}catch{items=[];}
+ const grandTotal=+b.grandTotal||0;
+ const doc=await SalesInvoice.create({...b,items,grandTotal,createdBy:q.user.id});
+ s.json({id:doc._id});
+}));
+r.get('/sales-invoices',auth(),W(async(q,s)=>s.json(await SalesInvoice.find().sort('-createdAt').limit(200))));
 
 module.exports=r;
