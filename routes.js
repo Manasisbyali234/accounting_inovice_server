@@ -403,7 +403,7 @@ let sharp;try{sharp=require('sharp')}catch{}
 // These are the HARD defaults used when no placement is saved.
 const PDF_DEFAULTS={valueX:433,numY:705.75,dateY:693.75}; // dateY measured from template: Invoice.Date label baseline
 
-function stampPage(page,font,p,invoiceNumber,dateStr){
+function stampPage(page,font,p,invoiceNumber,dateStr,signerName,signerDate){
  // Use saved valueX; fall back to measured default. NEVER use colonX as the text X.
  const tx=+(p.valueX||p.numX||PDF_DEFAULTS.valueX);
  const numY=+(p.numY||PDF_DEFAULTS.numY);
@@ -411,10 +411,14 @@ function stampPage(page,font,p,invoiceNumber,dateStr){
  // Single drawText per value â€” no rectangles, no backgrounds.
  page.drawText(invoiceNumber,{x:tx,y:numY,size:10,font,color:rgb(0,0,0)});
  page.drawText(dateStr,{x:tx,y:dateY,size:10,font,color:rgb(0,0,0)});
- // Digital signature lines above (Authorised Signatory) at Y=443
- page.drawText('Chidanand Mudakavi',{x:52.45,y:479,size:8,font,color:rgb(0,0,0)});
- page.drawText('Digitally signed by: Chidanand Mudakavi',{x:52.45,y:467,size:7,font,color:rgb(0,0,0)});
- page.drawText("Date: 2026.11.03 13:24:40 +05'30'",{x:52.45,y:455,size:7,font,color:rgb(0,0,0)});
+ if(signerName){
+  const d=signerDate?new Date(signerDate):new Date();
+  const pad=n=>String(n).padStart(2,'0');
+  const ts=d.getFullYear()+'.'+pad(d.getMonth()+1)+'.'+pad(d.getDate())+' '+pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds())+" +05'30'";
+  page.drawText('Chidanand Mudakavi',{x:52.45,y:479,size:8,font,color:rgb(0,0,0)});
+  page.drawText('Digitally signed by: Chidanand Mudakavi',{x:52.45,y:467,size:7,font,color:rgb(0,0,0)});
+  page.drawText('Date: '+ts,{x:52.45,y:455,size:7,font,color:rgb(0,0,0)});
+ }
 }
 
 const resizeSig=async data=>{
@@ -501,7 +505,7 @@ r.post('/sales-entry/generate',auth('admin','accountant','staff'),W(async(q,s)=>
   }
   const pdfDoc=await PDFDocument.load(pdfBytes,{updateMetadata:false});
   const font=await pdfDoc.embedFont(StandardFonts.Helvetica);
-  for(const page of pdfDoc.getPages())stampPage(page,font,p,invoiceNumber,dateStr);
+  const sn1=q.user?.name||''; const sd1=new Date(); for(const page of pdfDoc.getPages())stampPage(page,font,p,invoiceNumber,dateStr,sn1,sd1);
   const genBytes=await pdfDoc.save({useObjectStreams:false});
   outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
   await fsp.writeFile(path.join(uploadsDir,outFilename),genBytes).catch(()=>{});
@@ -572,7 +576,7 @@ r.post('/sales-entry/generate-bulk',auth('admin','accountant','staff'),upBulk.si
   outDoc.addPage(copiedPage);
   const page=outDoc.getPages()[0];
   const font=await outDoc.embedFont(StandardFonts.Helvetica);
-  stampPage(page,font,p,invoiceNumber,dateStr);
+  const sn2=q.user?.name||''; const sd2=new Date(); stampPage(page,font,p,invoiceNumber,dateStr,sn2,sd2);
   const outBytes=await outDoc.save({useObjectStreams:false});
   const outFilename='gen-'+invoiceNumber.replace(/[^a-zA-Z0-9]/g,'-')+'.pdf';
   await fsp.writeFile(path.join(uploadsDir,outFilename),outBytes).catch(()=>{});
