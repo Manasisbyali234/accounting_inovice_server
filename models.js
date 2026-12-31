@@ -1,5 +1,5 @@
 const m=require('mongoose'),S=m.Schema,O=S.Types.ObjectId;
-const Company=m.model('Company',new S({name:{type:String,unique:true},slug:{type:String,unique:true}}));
+const Company=m.model('Company',new S({name:{type:String,unique:true},slug:{type:String,unique:true},parentCompanyId:{type:O,ref:'Company',default:null}}));
 const User=m.model('User',new S({name:String,email:{type:String,unique:true},password:String,
  role:{type:String,enum:['admin','accountant','staff'],default:'staff'},signature:String,active:{type:Boolean,default:true},
  companyId:{type:O,ref:'Company'}}));

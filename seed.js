@@ -27,6 +27,8 @@ exports.seed=async()=>{
   {name:'Pampa Logistics & Services',slug:'pampa'},
   {name:'MAY Logistics',slug:'may'},
   {name:'MY Pharma',slug:'mypharma'},
+  {name:'FDC Limited',slug:'fdc'},
+  {name:'Mankind Pharma Ltd',slug:'mankind'},
  ];
  const companyDocs={};
  for(const c of companies){
@@ -34,9 +36,13 @@ exports.seed=async()=>{
   companyDocs[c.slug]=doc;
  }
  const pampa=companyDocs['pampa'],may=companyDocs['may'],pharma=companyDocs['mypharma'];
+ const fdc=companyDocs['fdc'],mankind=companyDocs['mankind'];
+ // Set FDC and Mankind as children of MY Pharma
+ await Company.updateOne({slug:'fdc'},{$set:{parentCompanyId:pharma._id}});
+ await Company.updateOne({slug:'mankind'},{$set:{parentCompanyId:pharma._id}});
 
  // 2. Seed base accounts for each company
- for(const co of [pampa,may,pharma]){
+ for(const co of [pampa,may,pharma,fdc,mankind]){
   for(const [name,type,group] of BASE_ACCOUNTS){
    await Account.updateOne({name,companyId:co._id},{$setOnInsert:{name,type,group,companyId:co._id}},{upsert:true});
   }
@@ -56,6 +62,8 @@ exports.seed=async()=>{
   {name:'Super Admin',email:'admin@demo.com',password:'Admin@123',companyId:pampa._id},
   {name:'MAY Admin',email:'mayadmin@demo.com',password:'May@123',companyId:may._id},
   {name:'Pharma Admin',email:'pharmaadmin@demo.com',password:'Pharma@123',companyId:pharma._id},
+  {name:'FDC Admin',email:'fdc@demo.com',password:'Fdc@123',companyId:fdc._id},
+  {name:'Mankind Admin',email:'mankind@demo.com',password:'Mankind@123',companyId:mankind._id},
  ];
  for(const u of users){
   const hashed=await bcrypt.hash(u.password,10);

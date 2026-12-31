@@ -1,0 +1,14 @@
+﻿function taxRoutes(prefix,Model,dupFields){
+ r.get('/tax/'+prefix,auth(),W(async(q,s)=>{
+  const f={companyId:cid(q)};
+  if(q.query.paymentStatus)f.paymentStatus=q.query.paymentStatus;
+  if(q.query.tdsStatus)f.tdsStatus=q.query.tdsStatus;
+  if(q.query.from||q.query.to){f.invoiceDate={};if(q.query.from)f.invoiceDate.$gte=new Date(q.query.from);if(q.query.to)f.invoiceDate.$lte=new Date(q.query.to)}
+  if(q.query.search){const re=new RegExp(q.query.search,'i');f.$or=[{invoiceNumber:re},{customerName:re},{supplierName:re},{gstin:re},{supplierGstin:re},{pan:re}]}
+  s.json(await Model.find(f).sort('-invoiceDate').limit(500));
+ }));
+ r.get('/tax/'+prefix+'/summary',auth(),W(async(q,s)=>{
+  const all=await Model.find({companyId:cid(q)}).lean();
+  const sum=(arr,k)=>arr.reduce((t,x)=>t+(x[k]||0),0);
+  const pending=all.filter(x=>x.paymentStatus==='pending'||x.tdsStatus==='pending');
+  const done=a

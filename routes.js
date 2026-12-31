@@ -8,9 +8,12 @@ const SECRET=()=>process.env.JWT_SECRET||'dev';
 const auth=(...roles)=>(q,s,n)=>{try{q.user=jwt.verify((q.headers.authorization||'').replace('Bearer ',''),SECRET());
  if(roles.length&&!roles.includes(q.user.role))return s.status(403).json({error:'Forbidden'});n()}catch{s.status(401).json({error:'Login required'})}};
 const cid=q=>q.user.companyId;
+// Returns array of companyIds for super-admin (own + children), or single id otherwise
+const cids=async q=>{const children=await Company.find({parentCompanyId:cid(q)}).lean();if(!children.length)return[cid(q)];return[cid(q),...children.map(c=>String(c._id))];}
+const cidFilter=async q=>{const ids=await cids(q);return ids.length>1?{$in:ids.map(id=>require('mongoose').Types.ObjectId.isValid(id)?new(require('mongoose').Types.ObjectId)(id):id)}:cid(q);}
 const log=(q,action,detail)=>Log.create({user:q.user.id,action,detail,companyId:cid(q)});
 // Block masters write (PUT/DELETE) for non-superadmin companies (all except pampa)
-const noMastersWrite=async(q,s,n)=>{const co=await Company.findById(cid(q)).lean();if(co&&co.slug!=='pampa')return s.status(403).json({error:'Masters edit/delete is not permitted for this account'});n()};
+const noMastersWrite=async(q,s,n)=>{const co=await Company.findById(cid(q)).lean();if(co&&!['pampa','fdc','mankind'].includes(co.slug))return s.status(403).json({error:'Masters edit/delete is not permitted for this account'});n()};
 const file=q=>q.file?'/uploads/'+q.file.filename:undefined;
 const bal=a=>a.debit-a.credit;
 
@@ -153,26 +156,28 @@ r.get('/reports/ledger',auth(),W(async(q,s)=>{const {account,party,from,to}=q.qu
  for(const e of es)for(const l of e.lines){if(account&&String(l.account)!==account)continue;if(party&&String(l.party)!==party)continue;
   run+=l.debit-l.credit;rows.push({date:e.date,voucher:e.voucherNo,ref:e.ref,narration:e.narration,debit:l.debit,credit:l.credit,balance:run})}
  s.json(rows)}));
-r.get('/reports/trial',auth(),W(async(q,s)=>{const b=(await balances(q.query)).map(a=>({account:a.name,debit:Math.max(bal(a),0),credit:Math.max(-bal(a),0)}));
- s.json({rows:b,totalDebit:b.reduce((x,y)=>x+y.debit,0),totalCredit:b.reduce((x,y)=>x+y.credit,0)})}));
+r.get('/reports/trial',auth(),W(async(q,s)=>{const cf=await cidFilter(q);const ids=Array.isArray(cf)?cf.$in:[cf];const rows=[];for(const id of ids){const b=(await balances({...q.query,companyId:id})).map(a=>({account:a.name,debit:Math.max(bal(a),0),credit:Math.max(-bal(a),0)}));rows.push(...b);}s.json({rows,totalDebit:rows.reduce((x,y)=>x+y.debit,0),totalCredit:rows.reduce((x,y)=>x+y.credit,0)})}));
 const pl=async(q,companyId)=>{const b=await balances({...q,companyId});const inc=b.filter(a=>a.type==='income').map(a=>({name:a.name,amount:-bal(a)}));
  const exp=b.filter(a=>a.type==='expense').map(a=>({name:a.name,amount:bal(a)}));
  const I=inc.reduce((x,y)=>x+y.amount,0),E=exp.reduce((x,y)=>x+y.amount,0);return {income:inc,expenses:exp,totalIncome:I,totalExpenses:E,netProfit:I-E}};
-r.get('/reports/pl',auth(),W(async(q,s)=>s.json(await pl(q.query,cid(q)))));
-r.get('/reports/balance-sheet',auth(),W(async(q,s)=>{const b=await balances({to:q.query.to,companyId:cid(q)});const p=await pl({to:q.query.to},cid(q));
- const assets=b.filter(a=>a.type==='asset').map(a=>({name:a.name,amount:bal(a)}));
- const liab=b.filter(a=>a.type==='liability').map(a=>({name:a.name,amount:-bal(a)}));
- const eq=b.filter(a=>a.type==='equity').map(a=>({name:a.name,amount:-bal(a)}));eq.push({name:'Current Profit',amount:p.netProfit});
+r.get('/reports/pl',auth(),W(async(q,s)=>{const cf=await cidFilter(q);const ids=Array.isArray(cf)?cf.$in:[cf];if(ids.length===1)return s.json(await pl(q.query,ids[0]));const results=await Promise.all(ids.map(id=>pl(q.query,id)));const inc=results.flatMap(r=>r.income),exp=results.flatMap(r=>r.expenses);const I=inc.reduce((x,y)=>x+y.amount,0),E=exp.reduce((x,y)=>x+y.amount,0);s.json({income:inc,expenses:exp,totalIncome:I,totalExpenses:E,netProfit:I-E});}));
+r.get('/reports/balance-sheet',auth(),W(async(q,s)=>{const cf=await cidFilter(q);const ids=Array.isArray(cf)?cf.$in:[cf];const allB=[];let np=0;for(const id of ids){const b=await balances({to:q.query.to,companyId:id});allB.push(...b);const p=await pl({to:q.query.to},id);np+=p.netProfit;}
+ const assets=allB.filter(a=>a.type==='asset').map(a=>({name:a.name,amount:bal(a)}));
+ const liab=allB.filter(a=>a.type==='liability').map(a=>({name:a.name,amount:-bal(a)}));
+ const eq=allB.filter(a=>a.type==='equity').map(a=>({name:a.name,amount:-bal(a)}));eq.push({name:'Current Profit',amount:np});
  const sum=x=>x.reduce((t,y)=>t+y.amount,0);s.json({assets,liabilities:liab,equity:eq,totalAssets:sum(assets),totalLiabilitiesEquity:sum(liab)+sum(eq)})}));
 r.get('/reports/outstanding',auth(),W(async(q,s)=>{const kind=q.query.kind||'sales';
- s.json((await Invoice.find({kind,companyId:cid(q),status:{$in:['outstanding','partial']},...(q.query.party?{party:q.query.party}:{})}).populate('party','name').sort('dueDate')).map(i=>({number:i.number,party:i.party?.name,dueDate:i.dueDate,total:i.total,paid:i.paid,balance:i.total-i.paid})))}));
+ s.json((await Invoice.find({kind,companyId:await cidFilter(q),status:{$in:['outstanding','partial']},...(q.query.party?{party:q.query.party}:{})}).populate('party','name').sort('dueDate')).map(i=>({number:i.number,party:i.party?.name,dueDate:i.dueDate,total:i.total,paid:i.paid,balance:i.total-i.paid})))}));
 r.get('/reports/party-balances',auth(),W(async(q,s)=>{const t=q.query.type||'customer',a=await acc(t==='customer'?'Receivables':'Payables',cid(q));
  const es=await Entry.aggregate([{$unwind:'$lines'},{$match:{'lines.account':a}},{$group:{_id:'$lines.party',d:{$sum:'$lines.debit'},c:{$sum:'$lines.credit'}}}]);
  const ps=await Party.find({type:t,companyId:cid(q)}).lean();s.json(ps.map(p=>{const x=es.find(e=>String(e._id)===String(p._id))||{d:0,c:0};return {name:p.name,balance:t==='customer'?x.d-x.c:x.c-x.d}}))}));
-r.get('/dashboard',auth(),W(async(q,s)=>{const b=await balances({companyId:cid(q)}),g=n=>b.filter(a=>a.group===n),sum=(x,f)=>x.reduce((t,a)=>t+f(a),0),now=new Date(),soon=new Date(now.getTime()+7*864e5);
+r.get('/dashboard',auth(),W(async(q,s)=>{const cf=await cidFilter(q);const ids=Array.isArray(cf)?cf.$in:[cf];const OID=require('mongoose').Types.ObjectId;
+ const allB=[];for(const id of ids){const b=await balances({companyId:id});allB.push(...b);}
+ const g=n=>allB.filter(a=>a.group===n),sum=(x,f)=>x.reduce((t,a)=>t+f(a),0),now=new Date(),soon=new Date(now.getTime()+7*864e5);
  const sales=sum(g('sales'),a=>a.credit-a.debit),purch=sum(g('purchase'),a=>a.debit-a.credit),exp=sum(g('expense'),bal)-purch;
- const open={status:{$in:['outstanding','partial']},companyId:cid(q)};
- const monthly=await Entry.aggregate([{$match:{companyId:new (require('mongoose').Types.ObjectId)(cid(q))}},{$unwind:'$lines'},{$lookup:{from:'accounts',localField:'lines.account',foreignField:'_id',as:'a'}},{$unwind:'$a'},
+ const open={status:{$in:['outstanding','partial']},companyId:cf};
+ const oidArr=ids.map(id=>OID.isValid(id)?new OID(id):id);
+ const monthly=await Entry.aggregate([{$match:{companyId:{$in:oidArr}}},{$unwind:'$lines'},{$lookup:{from:'accounts',localField:'lines.account',foreignField:'_id',as:'a'}},{$unwind:'$a'},
   {$match:{'a.group':{$in:['sales','purchase','expense']}}},{$group:{_id:{m:{$month:'$date'},g:'$a.group'},v:{$sum:{$subtract:['$lines.credit','$lines.debit']}}}}]);
  s.json({totalSales:sales,totalPurchases:purch,receivables:sum(g('receivable'),bal),payables:-sum(g('payable'),bal),
   bank:sum(g('bank'),bal),cash:sum(g('cash'),bal),income:sales,expenses:purch+exp,netProfit:sales-purch-exp,monthly,
@@ -180,7 +185,7 @@ r.get('/dashboard',auth(),W(async(q,s)=>{const b=await balances({companyId:cid(q
    dueSoon:await Invoice.countDocuments({...open,kind:'sales',dueDate:{$gte:now,$lte:soon}}),
    pendingSuppliers:await Invoice.countDocuments({...open,kind:'purchase'})}})}));
 // payment reminders: invoices whose due date is within each invoice's reminderDays
-r.get('/reminders',auth(),W(async(q,s)=>{const all=await Invoice.find({kind:'sales',companyId:cid(q),status:{$in:['outstanding','partial']}}).populate('party','name mobile email');
+r.get('/reminders',auth(),W(async(q,s)=>{const all=await Invoice.find({kind:'sales',companyId:await cidFilter(q),status:{$in:['outstanding','partial']}}).populate('party','name mobile email');
  s.json(all.filter(i=>i.dueDate&&(i.dueDate-Date.now())/864e5<=i.reminderDays))}));
 
 // ---- settings
@@ -251,7 +256,7 @@ r.get('/bank/reconcile',auth(),W(async(q,s)=>{const rows=[];for(const e of await
  if(String(l.account)===q.query.account)rows.push({entry:e._id,date:e.date?.toISOString().slice(0,10),voucher:e.voucherNo,ref:e.ref,debit:l.debit,credit:l.credit,cleared:!!l.cleared});s.json(rows)}));
 r.post('/bank/reconcile',auth('admin','accountant'),W(async(q,s)=>{await Entry.updateOne({_id:q.body.entry,'lines.account':q.body.account},{$set:{'lines.$.cleared':!!q.body.cleared}});s.json({ok:1})}));
 // ---- cash flow statement (cash+bank movement by activity; internal transfers & opening excluded)
-r.get('/reports/cashflow',auth(),W(async(q,s)=>{const ids=(await Account.find({group:{$in:['bank','cash']},companyId:cid(q)})).map(a=>String(a._id)),f={companyId:cid(q)};
+r.get('/reports/cashflow',auth(),W(async(q,s)=>{const cf=await cidFilter(q);const ids=(await Account.find({group:{$in:['bank','cash']},companyId:cf})).map(a=>String(a._id)),f={companyId:cf};
  if(q.query.from||q.query.to){f.date={};if(q.query.from)f.date.$gte=new Date(q.query.from);if(q.query.to)f.date.$lte=new Date(q.query.to)}
  const g={};for(const e of await Entry.find(f).lean())if(!['transfer','opening'].includes(e.voucherType))for(const l of e.lines)if(ids.includes(String(l.account)))g[e.voucherType]=(g[e.voucherType]||0)+l.debit-l.credit;
  const rows=Object.entries(g).map(([activity,amount])=>({activity,amount}));s.json({rows,netCashFlow:rows.reduce((t,x)=>t+x.amount,0)})}));
@@ -664,7 +669,7 @@ const upTax=multer({storage:multer.diskStorage({destination:uploadsDir,filename:
 
 function taxRoutes(prefix,Model,dupFields){
  r.get('/tax/'+prefix,auth(),W(async(q,s)=>{
-  const f={companyId:cid(q)};
+  const f={companyId:await cidFilter(q)};
   if(q.query.paymentStatus)f.paymentStatus=q.query.paymentStatus;
   if(q.query.tdsStatus)f.tdsStatus=q.query.tdsStatus;
   if(q.query.from||q.query.to){f.invoiceDate={};if(q.query.from)f.invoiceDate.$gte=new Date(q.query.from);if(q.query.to)f.invoiceDate.$lte=new Date(q.query.to)}
@@ -672,7 +677,7 @@ function taxRoutes(prefix,Model,dupFields){
   s.json(await Model.find(f).sort('-invoiceDate').limit(500));
  }));
  r.get('/tax/'+prefix+'/summary',auth(),W(async(q,s)=>{
-  const all=await Model.find({companyId:cid(q)}).lean();
+  const all=await Model.find({companyId:await cidFilter(q)}).lean();
   const sum=(arr,k)=>arr.reduce((t,x)=>t+(x[k]||0),0);
   const pending=all.filter(x=>x.paymentStatus==='pending'||x.tdsStatus==='pending');
   const done=all.filter(x=>x.paymentStatus!=='pending'&&x.tdsStatus!=='pending');
