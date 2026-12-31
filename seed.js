@@ -53,16 +53,17 @@ exports.seed=async()=>{
 
  // 4. Seed users
  const users=[
-  {name:'Admin',email:'admin@demo.com',password:'admin123',companyId:pampa._id},
+  {name:'Super Admin',email:'admin@demo.com',password:'Admin@123',companyId:pampa._id},
   {name:'MAY Admin',email:'mayadmin@demo.com',password:'May@123',companyId:may._id},
   {name:'Pharma Admin',email:'pharmaadmin@demo.com',password:'Pharma@123',companyId:pharma._id},
  ];
  for(const u of users){
-  if(!await User.findOne({email:u.email})){
-   await User.create({...u,password:await bcrypt.hash(u.password,10),role:'admin'});
+  const hashed=await bcrypt.hash(u.password,10);
+  const existing=await User.findOne({email:u.email});
+  if(!existing){
+   await User.create({...u,password:hashed,role:'admin'});
   } else {
-   // ensure existing users have companyId
-   await User.updateOne({email:u.email,companyId:{$exists:false}},{$set:{companyId:u.companyId}});
+   await User.updateOne({email:u.email},{$set:{companyId:u.companyId,password:hashed,role:'admin',active:true}});
   }
  }
 };

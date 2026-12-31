@@ -15,7 +15,7 @@ const Party=m.model('Party',new S({
  whatsapp:String,email:String,website:String,emergencyContact:String,
  gstin:String,pan:String,gstRegType:{type:String,enum:['registered','unregistered','composition'],default:'unregistered'},
  gstRegDate:Date,gstState:String,taxpayerType:String,
- tdsApplicable:{type:Boolean,default:false},tdsSection:String,
+ tdsApplicable:{type:Boolean,default:false},tdsSection:String,tdsPercentage:{type:Number,default:0},
  ownerFullName:String,ownerAadhaar:String,ownerPan:String,
  managerFullName:String,managerContact:String,
  authorizedPerson:String,authorizedDesignation:String,

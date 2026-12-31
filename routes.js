@@ -9,11 +9,13 @@ const auth=(...roles)=>(q,s,n)=>{try{q.user=jwt.verify((q.headers.authorization|
  if(roles.length&&!roles.includes(q.user.role))return s.status(403).json({error:'Forbidden'});n()}catch{s.status(401).json({error:'Login required'})}};
 const cid=q=>q.user.companyId;
 const log=(q,action,detail)=>Log.create({user:q.user.id,action,detail,companyId:cid(q)});
+// Block masters write (PUT/DELETE) for non-superadmin companies (all except pampa)
+const noMastersWrite=async(q,s,n)=>{const co=await Company.findById(cid(q)).lean();if(co&&co.slug!=='pampa')return s.status(403).json({error:'Masters edit/delete is not permitted for this account'});n()};
 const file=q=>q.file?'/uploads/'+q.file.filename:undefined;
 const bal=a=>a.debit-a.credit;
 
 // ---- auth & admin
-r.post('/login',W(async(q,s)=>{const u=await User.findOne({email:q.body.email,active:true});
+r.post('/login',W(async(q,s)=>{const u=await User.findOne({email:(q.body.email||'').trim().toLowerCase(),active:true});
  if(!u||!await bcrypt.compare(q.body.password,u.password))return s.status(401).json({error:'Invalid credentials'});
  const company=u.companyId?await Company.findById(u.companyId).lean():null;
  s.json({token:jwt.sign({id:u._id,role:u.role,name:u.name,companyId:String(u.companyId||'')},SECRET(),{expiresIn:'12h'}),user:{name:u.name,role:u.role,companyName:company?.name||'Pampa Logistics & Services'}})}));
@@ -31,7 +33,7 @@ const parsePartyBody=b=>{const d={...b};['address','bank','docs'].forEach(k=>{if
 
 for(const [p,M] of [['items',Item],['accounts',Account]]){
  r.get('/'+p,auth(),W(async(q,s)=>s.json(await M.find(q.query.type?{type:q.query.type,companyId:cid(q)}:q.query.group?{group:q.query.group,companyId:cid(q)}:{companyId:cid(q)}).sort('name'))));
- r.put('/'+p+'/:id',auth('admin','accountant'),W(async(q,s)=>s.json(await M.findOneAndUpdate({_id:q.params.id,companyId:cid(q)},q.body,{new:true}))));
+ r.put('/'+p+'/:id',auth('admin','accountant'),noMastersWrite,W(async(q,s)=>s.json(await M.findOneAndUpdate({_id:q.params.id,companyId:cid(q)},q.body,{new:true}))));
 }
 r.get('/parties',auth(),W(async(q,s)=>{
  const f={companyId:cid(q)};
@@ -39,13 +41,13 @@ r.get('/parties',auth(),W(async(q,s)=>{
  if(q.query.search){const re=new RegExp(q.query.search,'i');f.$or=[{name:re},{mobile:re},{gstin:re},{pan:re},{'address.city':re}];}
  s.json(await Party.find(f).sort('name'));
 }));
-r.put('/parties/:id',auth('admin','accountant'),upDocs.fields(docFields.map(n=>({name:n,maxCount:1}))),W(async(q,s)=>{
+r.put('/parties/:id',auth('admin','accountant'),noMastersWrite,upDocs.fields(docFields.map(n=>({name:n,maxCount:1}))),W(async(q,s)=>{
  const b=parsePartyBody(q.body);
  if(q.files){const docs=b.docs||{};docFields.forEach(k=>{if(q.files[k]&&q.files[k][0])docs[k]='/uploads/'+q.files[k][0].filename;});b.docs=docs;}
  s.json(await Party.findOneAndUpdate({_id:q.params.id,companyId:cid(q)},b,{new:true}));
 }));
 r.post('/items',auth('admin','accountant'),W(async(q,s)=>s.json(await Item.create({...q.body,companyId:cid(q)}))));
-r.put('/items/:id',auth('admin','accountant'),W(async(q,s)=>s.json(await Item.findOneAndUpdate({_id:q.params.id,companyId:cid(q)},q.body,{new:true}))));
+r.put('/items/:id',auth('admin','accountant'),noMastersWrite,W(async(q,s)=>s.json(await Item.findOneAndUpdate({_id:q.params.id,companyId:cid(q)},q.body,{new:true}))));
 r.post('/parties',auth('admin','accountant'),upDocs.fields(docFields.map(n=>({name:n,maxCount:1}))),W(async(q,s)=>{
  const b=parsePartyBody(q.body);
  if(b.gstin){const ex=await Party.findOne({gstin:b.gstin,companyId:cid(q)});if(ex)return s.status(409).json({error:'GSTIN already exists for '+ex.name});}
@@ -71,12 +73,12 @@ r.post('/contacts',auth('admin','accountant'),upContact.fields(contactDocFields.
  if(q.files){const docs=b.docs||{};contactDocFields.forEach(k=>{if(q.files[k]&&q.files[k][0])docs[k]='/uploads/'+q.files[k][0].filename;});b.docs=docs;}
  s.json(await Contact.create({...b,companyId:cid(q)}));
 }));
-r.put('/contacts/:id',auth('admin','accountant'),upContact.fields(contactDocFields.map(n=>({name:n,maxCount:1}))),W(async(q,s)=>{
+r.put('/contacts/:id',auth('admin','accountant'),noMastersWrite,upContact.fields(contactDocFields.map(n=>({name:n,maxCount:1}))),W(async(q,s)=>{
  const b=parseContactBody(q.body);
  if(q.files){const docs=b.docs||{};contactDocFields.forEach(k=>{if(q.files[k]&&q.files[k][0])docs[k]='/uploads/'+q.files[k][0].filename;});b.docs=docs;}
  s.json(await Contact.findOneAndUpdate({_id:q.params.id,companyId:cid(q)},b,{new:true}));
 }));
-r.delete('/contacts/:id',auth('admin'),W(async(q,s)=>{await Contact.findOneAndDelete({_id:q.params.id,companyId:cid(q)});s.json({ok:1})}));
+r.delete('/contacts/:id',auth('admin'),noMastersWrite,W(async(q,s)=>{await Contact.findOneAndDelete({_id:q.params.id,companyId:cid(q)});s.json({ok:1})}));
 
 // ---- sales & purchase invoices
 r.post('/invoices',auth('admin','accountant','staff'),up.single('file'),W(async(q,s)=>{
@@ -184,12 +186,12 @@ r.get('/reminders',auth(),W(async(q,s)=>{const all=await Invoice.find({kind:'sal
 // ---- settings
 r.get('/settings',auth(),W(async(q,s)=>s.json(await Setting.findOne({companyId:cid(q)})||{})));
 r.put('/settings',auth('admin'),W(async(q,s)=>s.json(await Setting.findOneAndUpdate({companyId:cid(q)},{company:q.body.company,address:q.body.address,gstin:q.body.gstin,financialYear:q.body.financialYear,invoicePrefix:q.body.invoicePrefix,companyId:cid(q)},{upsert:true,new:true}))));
-r.delete('/parties/:id',auth('admin'),W(async(q,s)=>{if(await Entry.exists({'lines.party':q.params.id,voucherType:{$ne:'opening'},companyId:cid(q)}))throw new Error('Party has transactions');
+r.delete('/parties/:id',auth('admin'),noMastersWrite,W(async(q,s)=>{if(await Entry.exists({'lines.party':q.params.id,voucherType:{$ne:'opening'},companyId:cid(q)}))throw new Error('Party has transactions');
  await Entry.deleteMany({'lines.party':q.params.id,voucherType:'opening',companyId:cid(q)});await Party.findOneAndDelete({_id:q.params.id,companyId:cid(q)});s.json({ok:1})}));
-r.delete('/accounts/:id',auth('admin'),W(async(q,s)=>{const a=await Account.findOne({_id:q.params.id,companyId:cid(q)});if(!['bank','expense'].includes(a.group))throw new Error('System account');
+r.delete('/accounts/:id',auth('admin'),noMastersWrite,W(async(q,s)=>{const a=await Account.findOne({_id:q.params.id,companyId:cid(q)});if(!['bank','expense'].includes(a.group))throw new Error('System account');
  if(await Entry.exists({'lines.account':a._id,voucherType:{$ne:'opening'},companyId:cid(q)}))throw new Error('Account has transactions');
  await Entry.deleteMany({'lines.account':a._id,voucherType:'opening',companyId:cid(q)});await a.deleteOne();s.json({ok:1})}));
-r.delete('/items/:id',auth('admin'),W(async(q,s)=>{await Item.findOneAndDelete({_id:q.params.id,companyId:cid(q)});s.json({ok:1})}));
+r.delete('/items/:id',auth('admin'),noMastersWrite,W(async(q,s)=>{await Item.findOneAndDelete({_id:q.params.id,companyId:cid(q)});s.json({ok:1})}));
 r.post('/entries/:id/reverse',auth('admin','accountant'),W(async(q,s)=>{const e=await Entry.findOne({_id:q.params.id,companyId:cid(q)});
  if(!['expense','transfer'].includes(e.voucherType))throw new Error('Only expense/transfer can be reversed here; delete invoices or refund payments instead');
  if(await Entry.exists({voucherType:'reversal',ref:e.voucherNo,companyId:cid(q)}))throw new Error('Already reversed');
@@ -291,7 +293,7 @@ r.get('/reports/customer-ledger',auth(),W(async(q,s)=>{
 
 r.get('/reports/vendor-balance',auth(),W(async(q,s)=>{
  const payAcc=await acc('Payables',cid(q));
- const f={type:'supplier',companyId:cid(q)};if(q.query.party)f._id=q.query.party;
+ const f={companyId:cid(q)};if(q.query.party)f._id=q.query.party;else f.type='supplier';
  const parties=await Party.find(f).lean();
  const df={companyId:cid(q)};if(q.query.from||q.query.to){df.date={};if(q.query.from)df.date.$gte=new Date(q.query.from);if(q.query.to)df.date.$lte=new Date(q.query.to)}
  const entries=await Entry.find(df).lean();
